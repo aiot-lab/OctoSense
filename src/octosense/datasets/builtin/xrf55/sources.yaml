@@ -1,0 +1,18 @@
+schema_version: 1
+dataset_id: xrf55
+sources:
+  volume1:
+    kind: kaggle
+    url: https://www.kaggle.com/datasets/xrfdataset/xrf55
+    filename: xrf55.zip
+    size: 86334807153
+  volume2:
+    kind: kaggle
+    url: https://www.kaggle.com/datasets/whisperyi/xrf55-2
+    filename: xrf55-2.zip
+    size: 81963525329
+  raw:
+    kind: kaggle
+    url: https://www.kaggle.com/datasets/xrfdataset/xrf55-rawdata
+    filename: xrf55-rawdata.zip
+    size: 27597836462

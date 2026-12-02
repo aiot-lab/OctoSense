@@ -1,83 +1,80 @@
-"""Run manifest schema owned by ``octosense.specs``."""
+"""Manifest of files written by a completed component training run."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, fields
+from pathlib import PurePosixPath
+from typing import Any, Self
 
 RUN_MANIFEST_KIND = "RunManifest"
+RUN_MANIFEST_ARTIFACT_SCHEMA_VERSION = 3
+_REQUIRED_ARTIFACTS = {"result", "checkpoint"}
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class RunManifest:
-    """Execution facts emitted after a benchmark run completes."""
+    """Relative artifact paths and SHA-256 hashes for one finished training run."""
 
+    run_id: str
+    device: str
+    checkpoint: str
+    artifact_paths: dict[str, str]
+    artifact_hashes: dict[str, str]
     kind: str = RUN_MANIFEST_KIND
-    run_id: str = ""
-    spec_digest: str = ""
-    dataset_digest: str = ""
-    git_sha: str = ""
-    seed: int | None = None
-    device: str | None = None
+    artifact_schema_version: int = RUN_MANIFEST_ARTIFACT_SCHEMA_VERSION
     status: str = "completed"
-    started_at: str | None = None
-    finished_at: str | None = None
-    artifact_root: str | None = None
-    metrics_path: str | None = None
-    environment_path: str | None = None
-    timing_path: str | None = None
-    protocol_path: str | None = None
 
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "kind": self.kind,
-            "run_id": self.run_id,
-            "spec_digest": self.spec_digest,
-            "dataset_digest": self.dataset_digest,
-            "git_sha": self.git_sha,
-            "seed": self.seed,
-            "device": self.device,
-            "status": self.status,
-            "started_at": self.started_at,
-            "finished_at": self.finished_at,
-            "artifact_root": self.artifact_root,
-            "metrics_path": self.metrics_path,
-            "environment_path": self.environment_path,
-            "timing_path": self.timing_path,
-            "protocol_path": self.protocol_path,
-        }
+    def __post_init__(self) -> None:
+        if self.kind != RUN_MANIFEST_KIND or self.status != "completed":
+            raise ValueError("RunManifest must describe a completed training run")
+        if self.artifact_schema_version != RUN_MANIFEST_ARTIFACT_SCHEMA_VERSION:
+            raise ValueError(
+                "RunManifest artifact_schema_version must be "
+                f"{RUN_MANIFEST_ARTIFACT_SCHEMA_VERSION}"
+            )
+        for name in ("run_id", "device"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"RunManifest {name} must be a nonempty string")
+        if self.checkpoint not in ("best", "final"):
+            raise ValueError("RunManifest checkpoint must be 'best' or 'final'")
+        if not isinstance(self.artifact_paths, Mapping) or not isinstance(
+            self.artifact_hashes, Mapping
+        ):
+            raise TypeError("RunManifest artifact_paths and artifact_hashes must be mappings")
+        if set(self.artifact_paths) != _REQUIRED_ARTIFACTS or set(self.artifact_hashes) != (
+            _REQUIRED_ARTIFACTS
+        ):
+            raise ValueError("RunManifest must register one result and one checkpoint with hashes")
+        for name, path in self.artifact_paths.items():
+            if not isinstance(path, str) or not path or "\\" in path or ":" in path:
+                raise ValueError(f"RunManifest artifact {name!r} requires a relative POSIX path")
+            relative = PurePosixPath(path)
+            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                raise ValueError(f"RunManifest artifact {name!r} requires a relative POSIX path")
+        if len({PurePosixPath(p) for p in self.artifact_paths.values()}) != len(
+            self.artifact_paths
+        ):
+            raise ValueError("RunManifest artifact paths must be distinct")
+        for name, digest in self.artifact_hashes.items():
+            if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+                raise ValueError(f"RunManifest artifact {name!r} requires a SHA-256 hex digest")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize run metadata, relative paths, and file digests."""
+        return asdict(self)
 
     @classmethod
-    def from_dict(cls, payload: dict[str, object] | None) -> "RunManifest":
-        if payload is None:
-            return cls()
-        return cls(
-            kind=str(payload.get("kind", RUN_MANIFEST_KIND) or RUN_MANIFEST_KIND),
-            run_id=str(payload.get("run_id", "") or ""),
-            spec_digest=str(payload.get("spec_digest", "") or ""),
-            dataset_digest=str(payload.get("dataset_digest", "") or ""),
-            git_sha=str(payload.get("git_sha", "") or ""),
-            seed=_optional_int(payload.get("seed")),
-            device=_optional_str(payload.get("device")),
-            status=str(payload.get("status", "completed") or "completed"),
-            started_at=_optional_str(payload.get("started_at")),
-            finished_at=_optional_str(payload.get("finished_at")),
-            artifact_root=_optional_str(payload.get("artifact_root")),
-            metrics_path=_optional_str(payload.get("metrics_path")),
-            environment_path=_optional_str(payload.get("environment_path")),
-            timing_path=_optional_str(payload.get("timing_path")),
-            protocol_path=_optional_str(payload.get("protocol_path")),
-        )
-
-
-def _optional_int(value: object) -> int | None:
-    if value is None or value == "":
-        return None
-    return int(value)
-
-
-def _optional_str(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value)
-    return text if text else None
-
-
-__all__ = ["RUN_MANIFEST_KIND", "RunManifest"]
+    def from_dict(cls, payload: Mapping[str, Any]) -> Self:
+        """Parse a complete manifest with an explicit schema version."""
+        if not isinstance(payload, Mapping):
+            raise TypeError("RunManifest must be a mapping")
+        keys = {field.name for field in fields(cls)}
+        if set(payload) != keys:
+            missing = sorted(keys - set(payload))
+            unexpected = sorted(set(payload) - keys, key=str)
+            raise ValueError(f"RunManifest fields are invalid: {missing=}, {unexpected=}")
+        return cls(**payload)

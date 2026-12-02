@@ -97,13 +97,15 @@ class SimpleCNN1D(BoundaryBackedModel):
         self.classifier = nn.Linear(self.hidden_dim, self.num_classes)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Forward pass.
+        """Extract temporal convolution features and globally pool them into class logits.
 
         Args:
-            x: Input tensor of shape (batch, time, feature)
+            x (Tensor): Real tensor shaped ``(batch, time, in_channels)``. The method
+                transposes the last two dimensions for Conv1d; named-axis metadata is
+                not interpreted and values must match the model dtype and device.
 
         Returns:
-            Output logits of shape (batch, num_classes)
+            Tensor: Unnormalized logits shaped ``(batch, num_classes)``.
         """
         # Input: (batch, time, feature)
         # Conv1D expects: (batch, channels, time)

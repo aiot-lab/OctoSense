@@ -1,0 +1,151 @@
+axes:
+  octo.wifi.axis.subc:
+    code: SUBC
+    preferred_name: subc
+    unit: index
+    category: frequency_bin
+    status: stable
+    aliases: [subcarrier]
+    description: OFDM subcarrier axis for WiFi CSI.
+fields:
+  octo.wifi.field.channel:
+    code: CHANNEL
+    preferred_name: channel
+    category: rf_channel
+    status: stable
+    description: IEEE 802.11 channel number used for the capture.
+  octo.wifi.field.subcarrier_spacing:
+    code: SUBCARRIER_SPACING
+    preferred_name: subcarrier_spacing
+    category: physical_quantity
+    unit: Hz
+    status: stable
+    aliases: [subcarrier_spacing_hz]
+    description: Spacing between adjacent CSI subcarriers in Hz.
+  octo.wifi.field.sequence_number:
+    code: SEQUENCE_NUMBER
+    preferred_name: seq
+    category: packet_identifier
+    status: stable
+    aliases: [sequence_number]
+    description: Hardware or tool sequence identifier for one capture.
+  octo.wifi.field.csi_length:
+    code: CSI_LENGTH
+    preferred_name: csi_length
+    category: payload_measure
+    status: stable
+    description: Raw CSI payload length reported by the reader header.
+  octo.wifi.field.rssi:
+    code: RSSI
+    preferred_name: rssi
+    category: signal_strength
+    status: stable
+    description: Receive signal strength indicator.
+  octo.wifi.field.rssi_a:
+    code: RSSI_A
+    preferred_name: rssi_a
+    category: signal_strength
+    status: stable
+    description: Receive signal strength for chain A.
+  octo.wifi.field.rssi_b:
+    code: RSSI_B
+    preferred_name: rssi_b
+    category: signal_strength
+    status: stable
+    description: Receive signal strength for chain B.
+  octo.wifi.field.rssi_c:
+    code: RSSI_C
+    preferred_name: rssi_c
+    category: signal_strength
+    status: stable
+    description: Receive signal strength for chain C.
+  octo.wifi.field.noise:
+    code: NOISE
+    preferred_name: noise
+    category: signal_quality
+    status: stable
+    description: Receiver noise or noise floor measurement.
+  octo.wifi.field.num_subcarriers:
+    code: NUM_SUBCARRIERS
+    preferred_name: num_subc
+    category: shape_metadata
+    status: stable
+    aliases: [num_subcarriers]
+    description: Number of CSI subcarriers represented by one capture.
+  octo.wifi.field.num_rx:
+    code: NUM_RX
+    preferred_name: num_rx
+    category: shape_metadata
+    status: stable
+    description: Number of receive antennas or chains reported for one capture.
+  octo.wifi.field.num_tx:
+    code: NUM_TX
+    preferred_name: num_tx
+    category: shape_metadata
+    status: stable
+    description: Number of transmit antennas or spatial streams reported for one capture.
+  octo.wifi.field.payload_size:
+    code: PAYLOAD_SIZE
+    preferred_name: payload_size
+    category: payload_measure
+    status: stable
+    description: Payload length in bytes reported by the hardware or capture tool.
+  octo.wifi.field.agc:
+    code: AGC
+    preferred_name: agc
+    category: gain_control
+    status: stable
+    description: Automatic gain control value reported for one capture.
+  octo.wifi.field.mac_src:
+    code: MAC_ADDR
+    preferred_name: mac_src
+    category: address
+    status: stable
+    aliases: [mac_addr, source_mac, tx_mac]
+    description: Source MAC address associated with one capture.
+  octo.wifi.field.data_rate:
+    code: DATA_RATE
+    preferred_name: data_rate
+    category: phy_metadata
+    status: stable
+    description: PHY data-rate or modulation-specific rate metadata.
+  octo.wifi.field.rate_format:
+    code: RATE_FORMAT
+    preferred_name: rate_format
+    category: phy_metadata
+    status: stable
+    description: IEEE 802.11 PHY rate-format enumeration or label.
+  octo.wifi.field.mcs:
+    code: MCS
+    preferred_name: mcs
+    category: phy_metadata
+    status: stable
+    description: Modulation and coding scheme index reported for one capture.
+tensors:
+  octo.wifi.tensor.csi:
+    code: DATA
+    preferred_name: csi
+    category: raw_signal
+    dtype: complex64
+    status: stable
+    aliases: [data]
+    axis_semantics:
+      - octo.common.axis.time
+      - octo.wifi.axis.subc
+      - octo.common.axis.tx
+      - octo.common.axis.rx
+    description: Canonical WiFi CSI tensor.
+provenance: {}
+representation:
+  octo.wifi.representation.dimension_names:
+    code: DIMENSION_NAMES
+    preferred_name: dimension_names
+    category: layout_metadata
+    status: stable
+    description: Ordered signal-dimension labels exported by a reader-side packet parser.
+  octo.wifi.representation.data_format:
+    code: DATA_FORMAT
+    preferred_name: data_format
+    category: layout_metadata
+    status: stable
+    description: Reader-declared data layout or numeric packing description for the CSI payload.

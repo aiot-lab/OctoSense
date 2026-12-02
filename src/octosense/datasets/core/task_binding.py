@@ -52,17 +52,61 @@ def _default_dataset_slot_shape(*, target_kind: str) -> list[object] | None:
     return None
 
 
-def _binding_optional_mapping(
-    payload: Any,
+def task_vocabulary_labels(
+    task_binding: Mapping[str, Any],
     *,
-    field_name: str,
+    owner: str = "task binding",
+) -> tuple[str, ...]:
+    """Return declared ordered class labels from a task definition payload."""
+    raw_labels = task_binding.get("labels")
+    if raw_labels is not None and raw_labels != "":
+        return tuple(_binding_string_list(raw_labels, field_name="labels", owner=owner))
+
+    label_space = task_binding.get("label_space")
+    if label_space is None or label_space == "":
+        return ()
+    if not isinstance(label_space, Mapping):
+        raise TypeError(f"{owner} field 'label_space' must be a mapping.")
+
+    nested_labels = label_space.get("labels")
+    if nested_labels is not None and nested_labels != "":
+        return tuple(
+            _binding_string_list(nested_labels, field_name="label_space.labels", owner=owner)
+        )
+
+    vocabulary = label_space.get("vocabulary")
+    if vocabulary is None or vocabulary == "":
+        return ()
+    if not isinstance(vocabulary, Mapping):
+        raise TypeError(f"{owner} field 'label_space.vocabulary' must be a mapping.")
+    vocab_labels = vocabulary.get("labels")
+    if vocab_labels is None or vocab_labels == "":
+        return ()
+    return tuple(
+        _binding_string_list(
+            vocab_labels,
+            field_name="label_space.vocabulary.labels",
+            owner=owner,
+        )
+    )
+
+
+def _normalize_leakage_keys(
+    leakage_keys: list[str],
+    *,
     owner: str,
-) -> dict[str, Any] | None:
-    if payload is None or payload == "":
-        return None
-    if not isinstance(payload, dict):
-        raise TypeError(f"{owner} field '{field_name}' must be a mapping.")
-    return copy.deepcopy(payload)
+) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw_key in leakage_keys:
+        key = str(raw_key).strip()
+        if not key:
+            raise ValueError(f"{owner} leakage_keys entries must be non-empty strings.")
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(key)
+    return normalized
 
 
 def resolve_dataset_task_binding_payload(
@@ -73,7 +117,6 @@ def resolve_dataset_task_binding_payload(
     """Compile dataset-local binding payload without duplicating canonical task semantics."""
 
     from octosense.tasks.definitions import load as load_task_definition
-    from octosense.tasks.leakage import resolve_dataset_leakage_keys
 
     binding_id = str(task_binding.get("binding_id") or "").strip()
     if not binding_id:
@@ -85,11 +128,12 @@ def resolve_dataset_task_binding_payload(
     task_spec = load_task_definition(task_id)
     semantic_schema = task_spec.target_schema
 
-    label_space = task_binding.get("label_space", {})
-    if label_space is None or label_space == "":
-        label_space = {}
-    if not isinstance(label_space, dict):
-        raise TypeError(f"{owner} task binding '{binding_id}' field 'label_space' must be a mapping.")
+    labels = list(
+        task_vocabulary_labels(
+            task_binding,
+            owner=f"{owner} task binding '{binding_id}'",
+        )
+    )
 
     target_binding = task_binding.get("target_binding", {})
     if target_binding is None or target_binding == "":
@@ -113,7 +157,7 @@ def resolve_dataset_task_binding_payload(
     dataset_target_schema: dict[str, object] = {}
     for semantic_field in semantic_schema.fields:
         concrete_field = field_mapping.get(semantic_field)
-        if concrete_field in {None, ""}:
+        if concrete_field is None or concrete_field == "":
             raise ValueError(
                 f"{owner} task binding '{binding_id}' must declare target_binding.fields."
                 f"{semantic_field} for canonical task_id '{task_id}'."
@@ -144,37 +188,15 @@ def resolve_dataset_task_binding_payload(
 
     concrete_schema: dict[str, object] = {"slots": slots}
     binding_payload: dict[str, object] = {
-        "task_binding": binding_id,
+        "task": binding_id,
         "task_id": task_id,
         "target_schema": concrete_schema,
     }
 
-    vocabulary = label_space.get("vocabulary")
-    if vocabulary is not None and vocabulary != "":
-        if not isinstance(vocabulary, dict):
-            raise TypeError(
-                f"{owner} task binding '{binding_id}' field 'label_space.vocabulary' must be a mapping."
-            )
-        binding_payload["vocabulary"] = copy.deepcopy(vocabulary)
-
-    name_source = _binding_optional_mapping(
-        label_space.get("name_source"),
-        field_name="label_space.name_source",
-        owner=f"{owner} task binding '{binding_id}'",
-    )
-    if name_source is not None:
-        binding_payload["name_source"] = name_source
-
-    labels = _binding_string_list(
-        label_space.get("labels"),
-        field_name="label_space.labels",
-        owner=f"{owner} task binding '{binding_id}'",
-    )
     if labels:
         binding_payload["labels"] = labels
 
-    leakage_keys = resolve_dataset_leakage_keys(
-        task_id,
+    leakage_keys = _normalize_leakage_keys(
         _binding_string_list(
             task_binding.get("leakage_keys"),
             field_name="leakage_keys",
@@ -182,18 +204,8 @@ def resolve_dataset_task_binding_payload(
         ),
         owner=f"{owner} task binding '{binding_id}'",
     )
-    if target_binding.get("source") not in {None, ""}:
-        binding_payload["target_source"] = str(target_binding["source"])
     if leakage_keys:
         binding_payload["leakage_keys"] = leakage_keys
-
-    for field_name in ("id_field", "name_field"):
-        value = label_space.get(field_name)
-        if value not in {None, ""}:
-            binding_payload[field_name] = str(value)
-
-    if task_binding.get("label_field") not in {None, ""}:
-        binding_payload["label_field"] = str(task_binding["label_field"])
 
     if dataset_target_schema:
         binding_payload["dataset_target_schema"] = dataset_target_schema
@@ -246,7 +258,9 @@ def _resolve_target_field_bridge_payload(
         if str(semantic_field).strip() and str(concrete_field).strip()
     }
     if not bridge:
-        raise ValueError(f"{owner} task binding must declare at least one target_binding.fields entry.")
+        raise ValueError(
+            f"{owner} task binding must declare at least one target_binding.fields entry."
+        )
     return bridge
 
 
@@ -265,7 +279,7 @@ def resolve_target_field_bridge_from_task_binding(
     try:
         binding_payload = get_dataset_binding_payload(
             resolved_dataset_id,
-            binding_kind="task_binding",
+            binding_kind="task",
             binding_id=resolved_binding_id,
         )
     except KeyError as exc:
@@ -278,9 +292,60 @@ def resolve_target_field_bridge_from_task_binding(
     return _resolve_target_field_bridge_payload(binding_payload, owner=owner)
 
 
+def materialize_dataset_target_schema(
+    binding_payload: Mapping[str, object],
+    *,
+    task_binding: Mapping[str, Any],
+    owner: str,
+    include_slots_and_leakage: bool = False,
+    require_nonempty_fields: bool = False,
+) -> dict[str, object]:
+    """Build the dataset-local target schema mapping from a resolved task binding."""
+
+    dataset_target_schema = binding_payload.get("dataset_target_schema")
+    resolved_shapes = (
+        dict(dataset_target_schema) if isinstance(dataset_target_schema, dict) else {}
+    )
+    target_binding = task_binding.get("target_binding")
+    if not isinstance(target_binding, dict):
+        raise TypeError(f"{owner} must define mapping field 'target_binding'.")
+    field_mapping = target_binding.get("fields")
+    if not isinstance(field_mapping, dict):
+        raise TypeError(f"{owner} must define mapping field 'target_binding.fields'.")
+    if require_nonempty_fields:
+        if not field_mapping:
+            raise ValueError(f"{owner} must declare at least one target_binding.fields entry.")
+        for semantic_field, concrete_field_value in field_mapping.items():
+            if not str(semantic_field or "").strip() or not str(concrete_field_value or "").strip():
+                raise ValueError(f"{owner} must not contain empty target_binding.fields entries.")
+
+    materialized_schema: dict[str, object] = {}
+    for concrete_field_value in field_mapping.values():
+        concrete_field = str(concrete_field_value or "").strip()
+        if not concrete_field:
+            raise ValueError(f"{owner} must not contain empty concrete target fields.")
+        shape = resolved_shapes.get(concrete_field, [])
+        if not isinstance(shape, list):
+            raise TypeError(
+                f"{owner} dataset_target_schema.{concrete_field} must resolve to a list shape."
+            )
+        materialized_schema[concrete_field] = list(shape)
+
+    if include_slots_and_leakage:
+        concrete_schema = binding_payload.get("target_schema")
+        if isinstance(concrete_schema, dict) and isinstance(concrete_schema.get("slots"), dict):
+            materialized_schema["slots"] = concrete_schema["slots"]
+        leakage_keys = task_binding.get("leakage_keys")
+        if leakage_keys is not None:
+            materialized_schema["leakage_keys"] = list(leakage_keys)
+    return materialized_schema
+
+
 __all__ = [
     "canonical_task_semantics",
+    "materialize_dataset_target_schema",
     "resolve_target_field_bridge_from_task_binding",
     "resolve_dataset_task_binding_payload",
     "resolve_materialized_task_identity",
+    "task_vocabulary_labels",
 ]

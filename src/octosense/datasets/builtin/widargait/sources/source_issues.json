@@ -1,0 +1,376 @@
+{
+  "entries": [
+    {
+      "paths": [
+        "20190713/user5/user5-1-31-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-31-r5.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-31-r6.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-31-r6.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r1.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r3.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r3.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r4.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r5.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-32-r6.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-32-r6.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-33-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-33-r1.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-33-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-33-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-33-r3.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-33-r3.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-1-33-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-1-33-r4.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-9-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-9-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-9-r3.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-9-r3.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-9-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-9-r4.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-9-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-9-r5.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-9-r6.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-9-r6.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r1.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r3.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r3.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r4.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r5.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-90-r6.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-90-r6.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r1.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r3.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r3.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r4.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r5.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-91-r6.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-91-r6.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-92-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-92-r1.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    },
+    {
+      "paths": [
+        "20190713/user5/user5-3-92-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "independent_publisher_payload",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1",
+      "archive_member": "20190713/user5/user5-3-92-r2.dat",
+      "archive_sha256": "c22f7a27772345c8486cfb0cf961f32f4ab28bd88d9fac8551db1ce2cbd245a5",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "observed_on": "2026-11-23"
+    }
+  ]
+}

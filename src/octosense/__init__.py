@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version as pkg_version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
 
 
 def _resolve_version() -> str:
@@ -17,6 +18,7 @@ __version__ = _resolve_version()
 _LAZY_MODULES = {
     "benchmarks",
     "core",
+    "dataloaders",
     "datasets",
     "io",
     "models",
@@ -24,11 +26,13 @@ _LAZY_MODULES = {
     "specs",
     "tasks",
     "transforms",
+    "viz",
 }
 __all__ = [
     "__version__",
     "benchmarks",
     "core",
+    "dataloaders",
     "datasets",
     "io",
     "models",
@@ -36,6 +40,7 @@ __all__ = [
     "specs",
     "tasks",
     "transforms",
+    "viz",
 ]
 
 

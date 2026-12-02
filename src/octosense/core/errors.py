@@ -18,6 +18,13 @@ class DimensionError(ContractError, ValueError):
         available_axes: list[str] | tuple[str, ...] | None = None,
         suggestion: str | None = None,
     ) -> None:
+        """Build an error message with optional axis context and a suggestion.
+
+        Args:
+            message: Description of the dimension mismatch.
+            available_axes: Axis names appended when the sequence is nonempty.
+            suggestion: Suggested axis name appended when nonempty.
+        """
         full_message = message
         if available_axes:
             full_message += f"\n  Available axes: {list(available_axes)}"
@@ -30,14 +37,9 @@ class MetadataError(ContractError, ValueError):
     """Raised when metadata is invalid or inconsistent."""
 
 
-class SchemaValidationError(ContractError, ValueError):
-    """Raised when a signal-like object fails structural schema validation."""
-
-
 __all__ = [
     "ContractError",
     "DimensionError",
     "MetadataError",
     "OctoSenseError",
-    "SchemaValidationError",
 ]

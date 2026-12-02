@@ -6,18 +6,19 @@ Parses CSI data from Atheros WiFi chips (ath9k CSI tool format).
 import logging
 import struct
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 import torch
 
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import RadioTensor, SignalMetadata, build_wifi_csi_axis_schema
-from octosense.io.readers.wifi.base import BaseWiFiReader, ReaderError
 from octosense.io.profiles.wifi import (
     build_centered_wifi_subcarrier_indices,
     channel_to_center_freq,
     resolve_wifi_subcarrier_spacing_hz,
 )
+from octosense.io.readers._sidecars import load_reader_definition_bundle
+from octosense.io.readers.wifi.base import BaseWiFiReader, ReaderError
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ HEADER_STRUCT_LE = struct.Struct(_CONFIG["header_struct_le"])
 BITS_PER_SYMBOL = int(_CONFIG["bits_per_symbol"])
 BANDWIDTH_MHZ_FOR_ZERO = int(_CONFIG["bandwidth_mhz_for_zero"])
 BANDWIDTH_MHZ_FOR_NONZERO = int(_CONFIG["bandwidth_mhz_for_nonzero"])
-_CANONICAL_DIMENSION_NAMES = tuple(build_wifi_csi_axis_schema().axes)
+_CANONICAL_DIMENSION_NAMES = tuple(build_axis_schema_for_modality("wifi").axes)
 _CANONICAL_DATA_FORMAT = "complex64[time,subc,tx,rx]"
 _PILOT_INDICES_BY_NUM_TONES = {
     int(num_tones): tuple(int(index) for index in indices)
@@ -46,9 +47,7 @@ def _signbit_convert(data: int, maxbit: int) -> int:
     return data
 
 
-def _get_next_bits(
-    buf: bytes, current_data: int, idx: int, bits_left: int
-) -> tuple[int, int, int]:
+def _get_next_bits(buf: bytes, current_data: int, idx: int, bits_left: int) -> tuple[int, int, int]:
     """Read next 16-bit chunk from buffer.
 
     Raises:
@@ -68,6 +67,28 @@ def _get_next_bits(
     return current_data, idx, bits_left
 
 
+class _AtherosPacket(TypedDict):
+    dimension_names: tuple[str, ...]
+    data_format: str
+    timestamp: int
+    timestamp_raw: int
+    csi_length: int
+    tx_channel: int
+    err_info: int
+    noise_floor: int
+    rate: int
+    bandwidth: int
+    num_tones: int
+    nr: int
+    nc: int
+    rssi: int
+    rssi_1: int
+    rssi_2: int
+    rssi_3: int
+    payload_length: int
+    csi_matrix: np.ndarray
+
+
 class AtherosReader(BaseWiFiReader):
     """Atheros WiFi CSI reader."""
 
@@ -77,6 +98,7 @@ class AtherosReader(BaseWiFiReader):
     reader_version = str(_CONFIG["reader_version"])
 
     def __init__(self) -> None:
+        """Initialize Atheros decoding with little-endian headers and zero offset."""
         super().__init__()
         self._size_struct = SIZE_STRUCT_LE
         self._header_struct = HEADER_STRUCT_LE
@@ -102,12 +124,10 @@ class AtherosReader(BaseWiFiReader):
         try:
             with open(file_path, "rb") as f:
                 endian = f.read(1)
-                if endian == b"\xFF":
-                    size_struct = SIZE_STRUCT_BE
+                if endian == b"\xff":
                     header_struct = HEADER_STRUCT_BE
                     initial = 1
                 else:
-                    size_struct = SIZE_STRUCT_LE
                     header_struct = HEADER_STRUCT_LE
                     initial = 0
 
@@ -121,14 +141,26 @@ class AtherosReader(BaseWiFiReader):
                 nc = header_block[9]
                 if not (1 <= nr <= 3 and 1 <= nc <= 3):
                     return False, (
-                        f"Invalid antenna counts (nr={nr}, nc={nc}). "
-                        "Not a valid Atheros CSI file."
+                        f"Invalid antenna counts (nr={nr}, nc={nc}). Not a valid Atheros CSI file."
                     )
                 return True, ""
         except Exception as e:
             return False, f"Failed to validate file: {e}"
 
-    def read_file(self, file_path: str | Path) -> list[RadioTensor]:
+    def read_packets(self, file_path: str | Path) -> list[RadioTensor]:
+        """Decode Atheros CSI records and annotate their stream sampling state.
+
+        Args:
+            file_path (str or Path): Atheros CSI binary recording. An initial ``0xff``
+                byte selects big-endian record headers for this read.
+
+        Returns:
+            list[RadioTensor]: Successfully decoded CSI frames in file order. A short
+                trailing record terminates decoding without adding a partial frame.
+
+        Raises:
+            ReaderError: If format validation fails or no CSI frames are decoded.
+        """
         file_path = Path(file_path)
         is_valid, msg = self.validate_format(file_path)
         if not is_valid:
@@ -137,7 +169,7 @@ class AtherosReader(BaseWiFiReader):
         # Detect endianness (side effect confined to read_file)
         with open(file_path, "rb") as f:
             endian = f.read(1)
-        if endian == b"\xFF":
+        if endian == b"\xff":
             self._size_struct = SIZE_STRUCT_BE
             self._header_struct = HEADER_STRUCT_BE
             self._initial = 1
@@ -168,7 +200,7 @@ class AtherosReader(BaseWiFiReader):
         self._assign_stream_sample_rate(signals)
         return signals
 
-    def __getstate__(self):
+    def __getstate__(self) -> dict[str, object]:
         """Serialize state for pickling (struct.Struct -> format string)."""
         state = self.__dict__.copy()
         state["_size_struct_fmt"] = self._size_struct.format
@@ -177,17 +209,19 @@ class AtherosReader(BaseWiFiReader):
         del state["_header_struct"]
         return state
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: dict[str, object]) -> None:
         """Restore state from pickle (format string -> struct.Struct)."""
         size_fmt = state.pop("_size_struct_fmt")
         header_fmt = state.pop("_header_struct_fmt")
+        if not isinstance(size_fmt, str) or not isinstance(header_fmt, str):
+            raise TypeError("Atheros struct formats must be strings")
         self.__dict__.update(state)
         self._size_struct = struct.Struct(size_fmt)
         self._header_struct = struct.Struct(header_fmt)
 
     def _parse_packet(self, data_block: bytes) -> RadioTensor | None:
         header = self._header_struct.unpack(data_block[:25])
-        data_dict = {
+        data_dict: _AtherosPacket = {
             "dimension_names": _CANONICAL_DIMENSION_NAMES,
             "data_format": _CANONICAL_DATA_FORMAT,
             "timestamp": int(header[0]),
@@ -209,21 +243,20 @@ class AtherosReader(BaseWiFiReader):
             "csi_matrix": self._parse_csi_array(data_block[25 : 25 + header[1]]),
         }
 
-        data_dict = self._cleanse_data(data_dict)
-        if data_dict is None:
+        if self._cleanse_data(data_dict) is None:
             return None
 
         csi = data_dict["csi_matrix"]  # (subc, tx, rx)
         data = torch.from_numpy(csi).unsqueeze(0)  # (1, subc, tx, rx)
 
         metadata = self._build_metadata(data_dict)
-        return RadioTensor.from_reader(data, build_wifi_csi_axis_schema(), metadata=metadata)
+        tensor = RadioTensor(data, build_axis_schema_for_modality("wifi"), metadata=metadata)
+        tensor.validate()
+        return tensor
 
-    def _cleanse_data(self, data_dict: dict) -> dict | None:
+    def _cleanse_data(self, data_dict: _AtherosPacket) -> _AtherosPacket | None:
         data_dict["bandwidth"] = (
-            BANDWIDTH_MHZ_FOR_ZERO
-            if data_dict["bandwidth"] == 0
-            else BANDWIDTH_MHZ_FOR_NONZERO
+            BANDWIDTH_MHZ_FOR_ZERO if data_dict["bandwidth"] == 0 else BANDWIDTH_MHZ_FOR_NONZERO
         )
         expected = data_dict["nc"] * data_dict["nr"] * data_dict["num_tones"]
         if data_dict["csi_matrix"].size != expected:
@@ -275,10 +308,8 @@ class AtherosReader(BaseWiFiReader):
 
         return complex_vals
 
-    def _build_metadata(self, data_dict: dict) -> SignalMetadata:
-        binding_input = {
-            key: value for key, value in data_dict.items() if key != "csi_matrix"
-        }
+    def _build_metadata(self, data_dict: _AtherosPacket) -> SignalMetadata:
+        binding_input = {key: value for key, value in data_dict.items() if key != "csi_matrix"}
         channel = int(data_dict["tx_channel"])
         try:
             center_freq = channel_to_center_freq(channel)
@@ -296,7 +327,6 @@ class AtherosReader(BaseWiFiReader):
             center_freq=center_freq,
             bandwidth=bandwidth,
             subcarrier_spacing=resolve_wifi_subcarrier_spacing_hz(),
-            subcarrier_indices=build_centered_wifi_subcarrier_indices(num_tones).tolist(),
             reader_id=self.reader_id,
             capture_device=self.device_name,
             data_version=f"ts_{timestamp_raw}",

@@ -1,62 +1,99 @@
 schema_version: 1
 dataset_id: mmfi
 fields:
-  summary: Multi-modal RF sensing dataset with WiFi and mmWave branches currently supported.
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      subject: subject_id
+      scene: environment_id
+      action: source_action_id
+      inspection_scope: source_inspection_scope
+      upstream_empty_count: upstream_empty_frame_count
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  source_issue_metadata:
+    source_status: For mmWave sequences, local indexed frame-file size observation; present, partially_empty, empty or missing. Present does not assert decoded validity. Empty files represent zero-point frames and remain in sequence order.
+    source_bytes: Sum of observed bytes of indexed frame*.bin regular files, cached at sequence discovery.
+    empty_frame_count: Number of indexed zero-byte mmWave frame files, corresponding to zero-point frames without removing them.
+    empty_frame_paths: Ordered zero-byte frame identities relative to the dataset root, including environment, subject, action and filename.
+    inspection_scope: indexed_mmwave_frame_file_sizes; metadata queries reuse the discovery observation without signal decoding or repeated file stats.
+    upstream_source_status: not_recorded unless independently established from publisher evidence; local zero bytes alone do not assert an upstream defect.
+    upstream_source_evidence: Per independently declared empty source frame, records canonical root-relative source_identity, official source_url, central_directory_sha256, publisher_declared_bytes, evidence_type and current local_status/local_matches_recorded_empty. Publisher declarations and current bytes remain separate.
+    upstream_empty_count: Number of publisher-declared empty frames in this sequence, regardless of current local contents.
+    upstream_empty_frame_paths: Ordered canonical root-relative publisher-declared empty-frame identities.
+    upstream_local_match_count: Number of publisher-declared empty frames whose current indexed local file is zero bytes.
+  summary: Multi-modal RF sensing dataset with WiFi CSI amplitude frames and mmWave point-cloud sequences.
   rf_profiles:
     wifi:
       sample_subdir: wifi-csi
       signal_modality: wifi
       device_type: Atheros CSI Tool
-      reader_id: wifi/mmfi
-      center_freq_hz: 5000000000.0
+      reader_id: mmfi/wifi
+      center_freq_hz: null
       bandwidth_hz: 40000000.0
-      nominal_sample_rate_hz: 320.0
-      axis_schema: [time, subc, tx, rx]
-      time_coord_unit: s
+      nominal_sample_rate_hz: null
+      axis_schema: [rx, subc, time]
+      time_coord_unit: index
       coord_units:
-        subc: index
-        tx: index
         rx: index
+        subc: index
+        time: index
     mmwave:
       sample_subdir: mmwave
       signal_modality: mmwave
       device_type: mmWave point cloud
-      reader_id: mmwave/mmfi
-      center_freq_hz: 60000000000.0
-      bandwidth_hz: 0.0
+      reader_id: mmfi/mmwave
+      center_freq_hz: null
+      bandwidth_hz: null
       axis_schema: [time, point, feature]
       time_coord_unit: frame
       coord_units:
         point: index
         feature: index
-  protocol_actions:
-    protocol1: [A02, A03, A04, A05, A13, A14, A17, A18, A19, A20, A21, A22, A23, A27]
-    protocol2: [A01, A06, A07, A08, A09, A10, A11, A12, A15, A16, A24, A25, A26]
-    protocol3:
-      - A01
-      - A02
-      - A03
-      - A04
-      - A05
-      - A06
-      - A07
-      - A08
-      - A09
-      - A10
-      - A11
-      - A12
-      - A13
-      - A14
-      - A15
-      - A16
-      - A17
-      - A18
-      - A19
-      - A20
-      - A21
-      - A22
-      - A23
-      - A24
-      - A25
-      - A26
-      - A27
+  evaluation_profiles:
+  - id: wifi-frame
+    selectors:
+      modality: wifi
+      variant: full
+      representation: csi_amplitude
+    expected:
+      signal_modality: wifi
+      reader_id: mmfi/wifi
+      center_freq_hz: null
+      bandwidth_hz: 40000000.0
+      nominal_sample_rate_hz: null
+      axis_schema:
+      - rx
+      - subc
+      - time
+      time_coord_unit: index
+      coord_units:
+        rx: index
+        subc: index
+        time: index
+      fixed_dims:
+        rx: 3
+        subc: 114
+        time: 10
+    basis: MMFiDataset._materialize_radiotensor uses MMFiWiFiFrameSample [3,114,10] with axes [rx, subc, time]. The paper specifies the Wi-Fi 40 MHz channel width, but only frequency bands (5 GHz Wi-Fi, 60-64 GHz radar), not calibrated centers. Stored measurements carry ordinal time coordinates, not a fabricated 320 Hz clock.
+  - id: mmwave-sequence
+    selectors:
+      modality: mmwave
+      variant: full
+      representation: point_cloud
+    expected:
+      signal_modality: mmwave
+      reader_id: mmfi/mmwave
+      center_freq_hz: null
+      bandwidth_hz: null
+      axis_schema:
+      - time
+      - point
+      - feature
+      time_coord_unit: frame
+      coord_units:
+        point: index
+        feature: index
+    basis: MMFiDataset mmWave uses its registered point-cloud sequence reader [T,P,5]. The paper specifies only the 60-64 GHz radar band, not calibrated center frequency or bandwidth.

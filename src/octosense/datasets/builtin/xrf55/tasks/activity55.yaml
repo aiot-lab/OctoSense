@@ -1,0 +1,7 @@
+task_id: classification/activity
+label_file: activity55-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- subject_id

@@ -1,0 +1,21 @@
+name: cross_scene
+default: false
+description: Cross-scene XRF55 split training on Scene 1 and evaluating on Scenes 2-4.
+strategy: rules
+assign:
+- split: train
+  where:
+    source_partition:
+    - Scene1
+    - Scene1-part2
+    - Scene1_part2
+    - Scene_1
+- split: test
+  where:
+    source_partition:
+    - Scene2
+    - Scene_2
+    - Scene3
+    - Scene_3
+    - Scene4
+    - Scene_4

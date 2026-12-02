@@ -1,0 +1,10 @@
+name: stratified
+default: true
+description: Deterministic 80/20 label-stratified train/val split.
+strategy: ratio
+fractions:
+  train: 0.8
+  val: 0.2
+method: stratified
+by: label
+seed: 41

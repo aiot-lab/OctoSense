@@ -1,44 +1,59 @@
+schema_version: 1
 dataset_id: signfi
 display_name: SignFi
-modalities:
-  - wifi
-supported_variants:
-  - home
-  - home-uplink
-  - lab
-  - lab-uplink
-  - lab150
-access:
-  kind: manual_only
-  public_urls:
-    - https://github.com/yongsen/SignFi
-  note: >-
-    SignFi is distributed as large MAT archives through the official GitHub page
-    and linked storage mirrors. OctoSense records the public entry point and
-    expects the user to place the downloaded MAT files under the configured root.
-license:
-  name: ""
-  spdx_id:
-  source_url:
-  redistribution_allowed: false
-  note: ""
-download:
-  allow_automated_download: false
-  requires_explicit_opt_in: true
-  supported_parts: []
-  note: ""
 paper:
-  title: "SignFi: Sign Language Recognition Using WiFi"
+  title: 'SignFi: Sign Language Recognition Using WiFi'
   url: https://doi.org/10.1145/3191755
   authors:
-    - Yongsen Ma
-    - Gang Zhou
-    - Shuangquan Wang
-    - Hongyang Zhao
-    - Woosub Jung
+  - Yongsen Ma
+  - Gang Zhou
+  - Shuangquan Wang
+  - Hongyang Zhao
+  - Woosub Jung
   citation_text: >-
     Ma, Y., Zhou, G., Wang, S., Zhao, H., and Jung, W. SignFi: Sign Language
-    Recognition Using WiFi. Proceedings of the ACM on Interactive, Mobile,
-    Wearable and Ubiquitous Technologies, 2018.
+    Recognition Using WiFi. Proceedings of the ACM on Interactive, Mobile, Wearable
+    and Ubiquitous Technologies, 2018.
+license:
+  name: SignFi Terms of Use
+  spdx_id: null
+  source_url: https://github.com/yongsen/SignFi#terms-of-use-for-signfi-dataset
+  redistribution_allowed: false
+access:
+  kind: public_download
+  release_url: https://github.com/yongsen/SignFi#files
 storage:
   default_root_subdir: signfi
+modalities:
+  wifi:
+    representations:
+      downlink_csi: {}
+      uplink_csi: {}
+variants:
+  home:
+    description: Home environment CSI traces covering 276 sign classes (2,760 traces
+      per link direction).
+    sources:
+      wifi/downlink_csi:
+      - home_276
+      wifi/uplink_csi:
+      - home_276
+  lab:
+    description: Laboratory environment CSI traces covering 276 sign classes (5,520
+      traces per link direction).
+    sources:
+      wifi/downlink_csi:
+      - lab_276_dl
+      wifi/uplink_csi:
+      - lab_276_ul
+  lab150:
+    description: Laboratory environment downlink CSI traces covering 150 sign classes
+      across five users (7,500 traces).
+    sources:
+      wifi/downlink_csi:
+      - lab_150
+default:
+  variant: home
+  modality: wifi
+  representation: downlink_csi
+  task: sign

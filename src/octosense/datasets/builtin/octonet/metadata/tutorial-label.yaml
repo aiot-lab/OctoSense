@@ -1,0 +1,12 @@
+label_file: full-label.yaml
+activities:
+- sit
+- walk
+- bow
+- drawzigzag
+- dance
+- drawcircleclockwise
+- falldown
+- jump
+- kicksomeone
+- pushsomeone

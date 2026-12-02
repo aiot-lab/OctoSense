@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,22 +20,40 @@ class PartitionPlan:
     remainder_split_name: str | None = None
 
     def selector(self) -> MetadataFilter:
+        """Build the metadata predicate represented by this partition plan."""
         return MetadataFilter(equals=dict(self.equals), predicate=self.predicate)
 
 
 def partition_positions(
-    rows: list[dict[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
     *,
     predicate: Callable[[dict[str, object]], bool] | None = None,
     **equals: object,
 ) -> tuple[list[int], list[int]]:
-    selected = compile_metadata_filter(predicate=predicate, **equals).select_positions(rows)
-    selected_set = set(selected)
-    remainder = [index for index in range(len(rows)) if index not in selected_set]
+    """Partition row positions into matching and remaining lists without reordering either list.
+
+    Args:
+        rows (list[dict[str, Any]]): Ordered metadata records; sample payloads are not read.
+        predicate (Callable[[dict[str, object]], bool] | None): Optional row predicate applied
+            together with equality conditions.
+        equals (object): Metadata field/value equality conditions combined with logical AND.
+    """
+    selector = compile_metadata_filter(predicate=predicate, **equals)
+    selected: list[int] = []
+    remainder: list[int] = []
+    for index, row in enumerate(rows):
+        positions = selected if selector.matches(row) else remainder
+        positions.append(index)
     return selected, remainder
 
 
 def partition_rows(rows: list[dict[str, Any]], key: str) -> dict[Any, list[int]]:
+    """Group metadata rows by ``row.get(key)``, including a ``None`` group for missing keys.
+
+    Args:
+        rows (list[dict[str, Any]]): Ordered metadata records; sample payloads are not read.
+        key (str): Metadata field used as the grouping key; missing values map to ``None``.
+    """
     partitions: dict[Any, list[int]] = defaultdict(list)
     for index, row in enumerate(rows):
         partitions[row.get(key)].append(index)

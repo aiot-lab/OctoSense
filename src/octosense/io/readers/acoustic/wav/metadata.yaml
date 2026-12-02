@@ -1,0 +1,9 @@
+reader_id: acoustic/wav
+modality: acoustic
+device_family: wav
+reader_class: WAVReader
+hardware_vendor: Generic
+hardware_family: WAV PCM Container
+source_type: wav
+notes:
+  - Supports PCM WAV files with mono or stereo channels.

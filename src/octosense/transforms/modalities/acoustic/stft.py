@@ -6,57 +6,18 @@ import time
 import numpy as np
 import torch
 
-from octosense.core.contracts import AxisContract, MetadataRequirement
-from octosense.core.errors import MetadataError
-from octosense.io.semantics.metadata import CoordinateAxis, TransformRecord
+from octosense.core import TransformRecord
+from octosense.core.contracts import AxisContract
+from octosense.io.semantics.metadata import CoordinateAxis
+from octosense.io.semantics.sampling import derive_sampling, resolve_sampling
 from octosense.io.semantics.schema import AxisMetadata, AxisSchema
 from octosense.io.tensor import RadioTensor, is_tracking_meta
 from octosense.transforms.core.base import BaseTransform
 from octosense.transforms.core.registry import registered_operator
-from octosense.transforms.ops.spectral import STFT
-
-
-@registered_operator(
-    required_axes=["sample"],
-    required_meta=["sample_rate"],
-    description="Acoustic waveform STFT along sample axis, produces freq and frame axes.",
-)
-class AcousticSTFT(STFT):
-    """Acoustic-specific STFT wrapper with waveform axis defaults."""
-
-    def __init__(
-        self,
-        n_fft: int = 256,
-        hop_length: int | None = None,
-        win_length: int | None = None,
-        window: torch.Tensor | None = None,
-        center: bool = True,
-        pad_mode: str = "reflect",
-        normalized: bool = False,
-        onesided: bool | None = None,
-    ) -> None:
-        super().__init__(
-            axis_name="sample",
-            n_fft=n_fft,
-            hop_length=hop_length,
-            win_length=win_length,
-            window=window,
-            center=center,
-            pad_mode=pad_mode,
-            normalized=normalized,
-            onesided=onesided,
-        )
-
-    def forward(self, x: RadioTensor) -> RadioTensor:
-        out = super().forward(x)
-        if out.metadata.transforms:
-            out.metadata.transforms[-1].name = "AcousticSTFT"
-        return out
 
 
 @registered_operator(
     required_axes=["sample", "mic"],
-    required_meta=["sample_rate"],
     description="Delay-and-sum beamforming for microphone arrays.",
 )
 class AcousticBeamforming(BaseTransform):
@@ -79,6 +40,17 @@ class AcousticBeamforming(BaseTransform):
         mic_spacing: float = 0.01,  # 1 cm default
         speed_of_sound: float = 343.0,
     ) -> None:
+        """Configure frequency-domain delay-and-sum steering for a linear array.
+
+        Args:
+            mic_positions (list[float], optional): Microphone positions in meters along
+                the array, one per microphone. Otherwise use equally spaced positions.
+            angles_deg (list[float], optional): Steering angles in degrees. ``None`` or
+                an empty list selects -90 through 90 degrees in 5-degree steps.
+            mic_spacing (float, optional): Default microphone separation in meters.
+                Default: ``0.01``.
+            speed_of_sound (float, optional): Propagation speed in m/s. Default: ``343``.
+        """
         super().__init__()
         # Default: linear array with 2 mics
         self.mic_positions = mic_positions
@@ -88,35 +60,47 @@ class AcousticBeamforming(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require sample and microphone axes with a known effective sample rate."""
         return AxisContract(
             required_axes=["sample", "mic"],
-            required_metadata=[
-                MetadataRequirement("sample_rate", "physical", required=True),
-            ],
+            required_sampling={"sample": "time"},
         )
 
     @property
     def output_contract(self) -> AxisContract:
+        """Replace ``mic`` by the steering ``angle`` axis."""
         return AxisContract(
             remove_axes=["mic"],
             add_axes=["angle"],
         )
 
     def expected_output_schema(self, x: RadioTensor) -> AxisSchema:
+        """Replace the microphone axis in place with angle metadata measured in degrees."""
         old_axes = list(x.axis_schema.axes)
         new_axes = ["angle" if ax == "mic" else ax for ax in old_axes]
-        axis_metadata = {
-            k: v for k, v in x.axis_schema.axis_metadata.items() if k != "mic"
-        }
+        axis_metadata = {k: v for k, v in x.axis_schema.axis_metadata.items() if k != "mic"}
         axis_metadata["angle"] = AxisMetadata("angle", "deg", "Steering angle")
         return AxisSchema(tuple(new_axes), axis_metadata=axis_metadata)
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Sum phase-steered microphone spectra and reconstruct real waveforms.
 
-        sample_rate = x.metadata.sample_rate
-        if sample_rate is None or sample_rate <= 0:
-            raise MetadataError("sample_rate must be positive for AcousticBeamforming")
+        Args:
+            x (RadioTensor): Real acoustic samples with ``sample`` and ``mic`` axes.
+
+        Returns:
+            RadioTensor: Contiguous float32 waveforms with microphone dimension replaced
+                by the number of steering angles. The sum is not divided by microphone
+                count. Metadata is copied, microphone-dependent coordinates invalidated,
+                and degree-valued angle coordinates added. Effective sample rate is retained.
+
+        Raises:
+            MetadataError: If the effective sample grid cannot be resolved.
+            RuntimeError: If input dtype or microphone geometry is incompatible.
+        """
+
+        sampling = resolve_sampling(x, "sample")
+        sample_rate = sampling.require_rate_hz()
 
         data = x.as_tensor()
         sample_dim = x.get_axis_index("sample")
@@ -126,11 +110,11 @@ class AcousticBeamforming(BaseTransform):
 
         # Determine mic positions
         if self.mic_positions is not None:
-            positions = torch.tensor(self.mic_positions, dtype=torch.float32,
-                                     device=data.device)
+            positions = torch.tensor(self.mic_positions, dtype=torch.float32, device=data.device)
         else:
-            positions = torch.arange(n_mics, dtype=torch.float32,
-                                     device=data.device) * self.mic_spacing
+            positions = (
+                torch.arange(n_mics, dtype=torch.float32, device=data.device) * self.mic_spacing
+            )
 
         angles_rad = torch.tensor(
             [a * math.pi / 180.0 for a in self.angles_deg],
@@ -144,9 +128,9 @@ class AcousticBeamforming(BaseTransform):
 
         # Build steering vectors: (n_angles, n_mics, n_freqs)
         # delay[a, m] = positions[m] * sin(angle[a]) / speed_of_sound
-        delays = torch.outer(
-            torch.sin(angles_rad), positions
-        ) / self.speed_of_sound  # (n_angles, n_mics)
+        delays = (
+            torch.outer(torch.sin(angles_rad), positions) / self.speed_of_sound
+        )  # (n_angles, n_mics)
 
         # Phase shift: exp(-j * 2*pi * f * delay)
         # steering: (n_angles, n_mics, n_freqs)
@@ -156,7 +140,7 @@ class AcousticBeamforming(BaseTransform):
 
         # Move mic and sample dims for einsum
         # data_fft shape: (..., sample_fft, ...) with mic_dim
-        # We need to perform: output[..., angle, freq] = sum_mic steering[angle, mic, freq] * data_fft[..., freq, mic]
+        # Sum steering[angle, mic, freq] * data_fft[..., freq, mic] over microphones.
 
         # Move data to standard form: put mic last, sample(fft) second-to-last
         perm = list(range(data_fft.ndim))
@@ -175,9 +159,7 @@ class AcousticBeamforming(BaseTransform):
         # steering: (n_angles, n_mics, n_freq)
         # data_flat: (batch, n_freq, n_mics)
         # output: (batch, n_angles, n_freq)
-        output = torch.einsum(
-            "amf,bfm->baf", steering, data_complex
-        )
+        output = torch.einsum("amf,bfm->baf", steering, data_complex)
 
         # IFFT back to time domain: (batch, n_angles, sample)
         output_time = torch.fft.irfft(output, n=n_samples, dim=-1)
@@ -187,24 +169,32 @@ class AcousticBeamforming(BaseTransform):
 
         # Swap to (..., sample, angle) to match convention
         output_time = output_time.transpose(-2, -1)
+        # Restore original dimension positions, with angle occupying mic's slot.
+        inverse_perm = [perm.index(dim) for dim in range(len(perm))]
+        output_time = output_time.permute(inverse_perm).contiguous()
 
         # Build new schema: replace mic with angle, keep order
         old_axes = list(x.axis_schema.axes)
         new_axes = ["angle" if ax == "mic" else ax for ax in old_axes]
-        axis_metadata = {
-            k: v for k, v in x.axis_schema.axis_metadata.items() if k != "mic"
-        }
+        axis_metadata = {k: v for k, v in x.axis_schema.axis_metadata.items() if k != "mic"}
         axis_metadata["angle"] = AxisMetadata("angle", "deg", "Steering angle")
         new_schema = AxisSchema(tuple(new_axes), axis_metadata=axis_metadata)
 
-        if is_tracking_meta():
-            new_metadata = x.metadata.copy()
-            new_metadata.coords["angle"] = CoordinateAxis(
-                "angle",
-                values=np.array(self.angles_deg, dtype=np.float32),
-                unit="deg",
-            )
+        new_metadata = x.metadata.copy()
+        new_metadata.sampling["sample"] = derive_sampling(
+            sampling,
+            "AcousticBeamforming",
+            rate_hz=sample_rate,
+            origin_s=sampling.origin_s,
+        )
+        new_metadata.drop_coords_for_axes(["mic"], "AcousticBeamforming consumes microphones")
+        new_metadata.coords["angle"] = CoordinateAxis(
+            "angle",
+            values=np.array(self.angles_deg, dtype=np.float32),
+            unit="deg",
+        )
 
+        if is_tracking_meta():
             new_metadata.transforms.append(
                 TransformRecord(
                     name="AcousticBeamforming",
@@ -216,12 +206,8 @@ class AcousticBeamforming(BaseTransform):
                     timestamp=time.time(),
                 )
             )
-        else:
-            new_metadata = x.metadata
 
-        return RadioTensor(
-            data=output_time, axis_schema=new_schema, metadata=new_metadata
-        )
+        return RadioTensor(data=output_time, axis_schema=new_schema, metadata=new_metadata)
 
 
-__all__ = ["AcousticSTFT", "AcousticBeamforming"]
+__all__ = ["AcousticBeamforming"]

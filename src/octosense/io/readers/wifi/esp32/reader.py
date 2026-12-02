@@ -8,8 +8,10 @@ Reference:
 
 Format:
 - CSV format with JSON arrays in 'data' column
-- Columns: `type`, `id`, `mac_addr`, `rssi`, `rate`, `noise_floor`, `fft_gain`, `agc_gain`, `channel`, `local_timestamp`, `sig_len`, `rx_state`, `len`, `first_word`, `data`
-- CSI data formats: 106, 114, 128, 234, 256, 384 subcarriers
+- Columns: `type`, `id`, `mac_addr`, `rssi`, `rate`, `noise_floor`,
+  `fft_gain`, `agc_gain`, `channel`, `local_timestamp`, `sig_len`, `rx_state`,
+  `len`, `first_word`, `data`
+- CSI payload lengths: 106, 114, 128, 234, 256, 384 scalar I/Q values
 """
 
 import csv
@@ -20,19 +22,18 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from octosense.io.readers.wifi.base import (
-    BaseWiFiReader,
-    ReaderError,
-    _compact_metadata_kwargs,
-)
 from octosense.io.profiles.wifi import (
     bandwidth_from_subcarrier_count,
     build_centered_wifi_subcarrier_indices,
     channel_to_center_freq,
     resolve_wifi_subcarrier_spacing_hz,
 )
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import RadioTensor, SignalMetadata, build_wifi_csi_axis_schema
+from octosense.io.readers._sidecars import load_reader_definition_bundle
+from octosense.io.readers.wifi.base import (
+    BaseWiFiReader,
+    ReaderError,
+)
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ DEFAULT_NOISE_FLOOR = int(_CONFIG["default_noise_floor_dbm"])
 BANDWIDTH_BY_MAX_SUBC = {
     int(key): float(value) for key, value in _CONFIG["bandwidth_by_max_subc_hz"].items()
 }
-_CANONICAL_DIMENSION_NAMES = tuple(build_wifi_csi_axis_schema().axes)
+_CANONICAL_DIMENSION_NAMES = tuple(build_axis_schema_for_modality("wifi").axes)
 _CANONICAL_DATA_FORMAT = "complex64[time,subc,tx,rx]"
 
 
@@ -74,9 +75,13 @@ class ESP32Reader(BaseWiFiReader):
     with complete metadata.
 
     Example:
+        Read a capture in the documented file format:
+
+        >>> from octosense.io.readers.wifi import ESP32Reader
         >>> reader = ESP32Reader()
-        >>> signals = reader.read_file('esp32_data.csv')
-        >>> print(signals[0].describe())
+        >>> signal = reader.read("esp32_data.csv")
+        >>> signal.axis_schema.axes
+        ('time', 'subc', 'tx', 'rx')
     """
 
     modality = "wifi"
@@ -111,7 +116,7 @@ class ESP32Reader(BaseWiFiReader):
 
         # Check first line for required columns
         try:
-            with open(file_path, encoding='utf-8') as f:
+            with open(file_path, encoding="utf-8") as f:
                 reader = csv.DictReader(f)
                 fieldnames = reader.fieldnames or []
 
@@ -119,8 +124,7 @@ class ESP32Reader(BaseWiFiReader):
 
                 if missing:
                     return False, (
-                        f"Missing required columns: {missing}. "
-                        f"Found columns: {fieldnames}."
+                        f"Missing required columns: {missing}. Found columns: {fieldnames}."
                     )
 
                 return True, ""
@@ -128,14 +132,16 @@ class ESP32Reader(BaseWiFiReader):
         except Exception as e:
             return False, f"Failed to read CSV: {e}"
 
-    def read_file(self, file_path: str | Path) -> list[RadioTensor]:
+    def read_packets(self, file_path: str | Path) -> list[RadioTensor]:
         """Read all CSI frames from ESP32 CSV file.
 
         Args:
             file_path: Path to ESP32 CSV file
 
         Returns:
-            List of RadioTensor objects (one per valid CSI frame)
+            List of RadioTensor objects (one per CSI frame). Non-CSI log rows are
+            ignored; a malformed CSI row fails the whole read instead of returning
+            a partial capture.
 
         Raises:
             ReaderError: If file format is invalid or parsing fails
@@ -147,25 +153,30 @@ class ESP32Reader(BaseWiFiReader):
 
         signals = []
 
-        with open(file_path, encoding='utf-8') as f:
+        with open(file_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
 
             for i, row in enumerate(reader, start=1):
                 try:
                     # Filter CSI_DATA frames
-                    if row.get('type') != 'CSI_DATA':
+                    if row.get("type") != "CSI_DATA":
                         continue
 
                     # Parse row
-                    signal = self._parse_row(row, row_offset=i)
-                    if signal is not None:
-                        signals.append(signal)
+                    signals.append(self._parse_row(row, row_offset=i))
 
-                except ReaderError:
-                    raise
+                except ReaderError as e:
+                    raise ReaderError(
+                        e.message,
+                        offset=e.offset if e.offset is not None else i,
+                        context={**e.context, "file_path": str(file_path)},
+                    ) from e
                 except Exception as e:
-                    logger.warning(f"Failed to parse row {i}: {e}")
-                    continue
+                    raise ReaderError(
+                        f"Failed to parse ESP32 CSI row {i}: {e}",
+                        offset=i,
+                        context={"file_path": str(file_path)},
+                    ) from e
 
         if not signals:
             raise ReaderError(
@@ -177,7 +188,7 @@ class ESP32Reader(BaseWiFiReader):
         logger.info(f"Read {len(signals)} CSI frames from {file_path}")
         return signals
 
-    def _parse_row(self, row: dict[str, str], row_offset: int = 0) -> RadioTensor | None:
+    def _parse_row(self, row: dict[str, str], row_offset: int = 0) -> RadioTensor:
         """Parse a single CSV row into RadioTensor.
 
         Args:
@@ -185,16 +196,16 @@ class ESP32Reader(BaseWiFiReader):
             row_offset: Row number in original file for error reporting
 
         Returns:
-            RadioTensor or None if parsing fails
+            RadioTensor decoded from the CSI payload and metadata.
         """
         # Extract basic metadata
         channel_raw = row.get("channel")
-        channel = int(channel_raw) if channel_raw not in {None, ""} else None
-        rssi = float(row.get('rssi', 0))
+        channel = int(channel_raw) if channel_raw is not None and channel_raw != "" else None
+        rssi = float(row.get("rssi", 0))
         noise_floor = int(row.get("noise_floor", DEFAULT_NOISE_FLOOR))
-        local_timestamp = int(row.get('local_timestamp', 0))
-        seq_num = int(row.get('id', 0))
-        mac_addr = row.get('mac_addr') or row.get('mac') or 'unknown'
+        local_timestamp = int(row.get("local_timestamp", 0))
+        seq_num = int(row.get("id", 0))
+        mac_addr = row.get("mac_addr") or row.get("mac") or "unknown"
         raw_fields: dict[str, object] = {
             "type": row.get("type", ""),
             "id": seq_num,
@@ -217,21 +228,21 @@ class ESP32Reader(BaseWiFiReader):
                 raw_fields[key] = value
 
         # Parse CSI data array
-        data_str = row.get('data', '[]')
+        data_str = row.get("data", "[]")
         try:
             csi_array = self._parse_csi_array(data_str)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
             raise ReaderError(
                 "Invalid JSON in ESP32 CSI payload",
                 offset=row_offset,
                 context={"payload_preview": data_str[:80]},
-            )
+            ) from e
         except Exception as e:
-            logger.warning(f"Failed to parse CSI array: {e}")
-            return None
-
-        if csi_array is None:
-            return None
+            raise ReaderError(
+                f"Invalid ESP32 CSI payload: {e}",
+                offset=row_offset,
+                context={"payload_preview": data_str[:80]},
+            ) from e
 
         # Compute metadata
         center_freq, bandwidth = self._compute_freq_params(channel, csi_array.shape[0])
@@ -253,32 +264,31 @@ class ESP32Reader(BaseWiFiReader):
         )
         return self._build_tensor(csi_array, metadata)
 
-    def _parse_csi_array(self, data_str: str) -> np.ndarray | None:
+    def _parse_csi_array(self, data_str: str) -> np.ndarray:
         """Parse CSI data string into complex numpy array.
 
         Args:
             data_str: JSON array string (e.g., '[1,2,3,4,...]')
 
         Returns:
-            Complex numpy array of shape (num_subc, 1, 1) or None if invalid
+            Complex numpy array of shape (num_subc, 1, 1).
 
         Raises:
             json.JSONDecodeError: If JSON parsing fails (caught by caller).
+            ValueError: If the payload is not a supported numeric I/Q array.
         """
         # Parse JSON array - let JSONDecodeError propagate
         data_list = json.loads(data_str)
 
         if not isinstance(data_list, list):
-            return None
+            raise ValueError("CSI payload must be a JSON array")
 
         # Validate format
         data_len = len(data_list)
         if data_len not in VALID_CSI_FORMATS:
-            logger.warning(
-                f"Invalid CSI format: {data_len} values. "
-                f"Valid formats: {VALID_CSI_FORMATS}"
+            raise ValueError(
+                f"Invalid CSI format: {data_len} values. Valid formats: {VALID_CSI_FORMATS}"
             )
-            return None
         self.current_format = str(data_len)
 
         # Convert to complex array (real/imag pairs)
@@ -312,7 +322,9 @@ class ESP32Reader(BaseWiFiReader):
         # Convert to PyTorch tensor (add time dimension)
         data = torch.from_numpy(csi_array).unsqueeze(0)  # (1, subc, tx, rx)
 
-        return RadioTensor.from_reader(data, build_wifi_csi_axis_schema(), metadata=metadata)
+        tensor = RadioTensor(data, build_axis_schema_for_modality("wifi"), metadata=metadata)
+        tensor.validate()
+        return tensor
 
     def _build_metadata(
         self,
@@ -324,16 +336,13 @@ class ESP32Reader(BaseWiFiReader):
     ) -> SignalMetadata:
         """Build SignalMetadata for ESP32 CSI frame."""
         metadata = SignalMetadata(
-            **_compact_metadata_kwargs(
-                modality="wifi",
-                center_freq=center_freq,
-                bandwidth=bandwidth,
-                subcarrier_spacing=resolve_wifi_subcarrier_spacing_hz(),
-                subcarrier_indices=build_centered_wifi_subcarrier_indices(num_subc).tolist(),
-                reader_id=self.reader_id,
-                capture_device=self.device_name,
-                data_version=f"seq_{seq_num}",
-            )
+            modality="wifi",
+            center_freq=center_freq,
+            bandwidth=bandwidth,
+            subcarrier_spacing=resolve_wifi_subcarrier_spacing_hz(),
+            reader_id=self.reader_id,
+            capture_device=self.device_name,
+            data_version=f"seq_{seq_num}",
         )
 
         # Explicit coordinate axes

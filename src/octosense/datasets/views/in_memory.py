@@ -8,6 +8,7 @@ import torch
 from torch.utils.data import Dataset
 
 from octosense.core import DescribeNode
+from octosense.datasets.core.member_fields import metadata_int
 from octosense.datasets.core.schema import DatasetMetadata
 from octosense.io.semantics.metadata import SignalMetadata
 from octosense.io.semantics.schema import AxisSchema
@@ -31,6 +32,22 @@ class InMemoryClassificationDataset(Dataset[tuple[RadioTensor, int]]):
         sample_ids: Sequence[str] | None = None,
         dataset_metadata: DatasetMetadata | None = None,
     ) -> None:
+        """Retain decoded signals and aligned integer targets in an in-memory dataset.
+
+        Args:
+            samples (Sequence[RadioTensor]): Decoded signal samples in the same order as the
+                targets.
+            labels (Sequence[int]): Integer classification targets aligned with ``samples``.
+            label_mapping (dict[str, int]): Mapping from human-readable class names to integer
+                targets.
+            sample_ids (Sequence[str] | None): Stable sample identifiers. Omission creates
+                positional identifiers.
+            dataset_metadata (DatasetMetadata | None): Dataset-level acquisition and population
+                metadata.
+
+        Raises:
+            ValueError: The number of samples differs from the number of targets.
+        """
         if len(samples) != len(labels):
             raise ValueError(f"samples/labels length mismatch: {len(samples)} != {len(labels)}")
         self.samples = list(samples)
@@ -68,33 +85,46 @@ class InMemoryClassificationDataset(Dataset[tuple[RadioTensor, int]]):
             )
 
     def __len__(self) -> int:
+        """Return the number of samples exposed by this dataset."""
         return len(self.samples)
 
     def __getitem__(self, idx: int) -> tuple[RadioTensor, int]:
-        return self.samples[idx], int(self._metadata_rows[idx]["label"])
+        """Return the stored RadioTensor and its integer target at ``idx``.
+
+        Args:
+            idx (int): Zero-based sample position in this dataset.
+        """
+        return self.samples[idx], metadata_int(self._metadata_rows[idx]["label"])
 
     def get_labels(self) -> list[int]:
-        return [int(row["label"]) for row in self._metadata_rows]
+        """Return integer classification targets in dataset order."""
+        return [metadata_int(row["label"]) for row in self._metadata_rows]
 
     def get_label_mapping(self) -> dict[str, int]:
+        """Return a copy of the mapping from class names to integer targets."""
         return dict(self.label_mapping)
 
     def get_target_schema(self) -> dict[str, object]:
+        """Return the dataset-local target layout as a dictionary."""
         return dict(self._target_schema)
 
     def get_sample_id(self, idx: int) -> str:
+        """Return the stable sample identifier at dataset position ``idx``."""
         return self.sample_ids[idx]
 
     def metadata_rows(self) -> list[dict[str, object]]:
+        """Return metadata records in dataset order without decoding signal payloads."""
         return [dict(row) for row in self._metadata_rows]
 
     def sample_describe_tree(self) -> DescribeNode:
+        """Describe the sample representation from metadata without decoding a sample."""
         if self._sample_describe_tree is None:
             raise ValueError("InMemoryClassificationDataset has no samples")
         return self._sample_describe_tree
 
     @property
     def dataset_metadata(self) -> DatasetMetadata | None:
+        """Return the dataset-level identity, acquisition, and population metadata."""
         return self._dataset_metadata
 
 
@@ -133,14 +163,16 @@ def radiotensor_samples_from_tensor_input(
                 "('sample', 'item', 'batch'), "
                 f"got {sample_axis!r}"
             )
-        sample_tensor = rt.to_tensor(contiguous=True)[sample_idx]
+        sample_tensor = rt.as_tensor().contiguous()[sample_idx]
         sample_axes = tuple(rt.axis_schema.axes[1:])
         axis_metadata = {
-            name: meta
-            for name, meta in rt.axis_schema.axis_metadata.items()
-            if name in sample_axes
+            name: meta for name, meta in rt.axis_schema.axis_metadata.items() if name in sample_axes
         }
         copied_metadata = rt.metadata.copy()
+        copied_metadata.slice_coords(
+            {sample_axis: sample_idx},
+            axis_sizes={sample_axis: int(rt.shape[0])},
+        )
         copied_metadata.coords.pop(sample_axis, None)
         return RadioTensor(
             sample_tensor,
@@ -154,9 +186,19 @@ def radiotensor_samples_from_tensor_input(
             raise ValueError("tensor sequence must not be empty")
         if not all(isinstance(sample, RadioTensor) for sample in samples):
             raise TypeError("tensor sequence must contain only RadioTensor samples")
+        if axis_names is not None or metadata is not None:
+            raise ValueError(
+                "datasets.from_tensor(...) does not accept axis_names or metadata when "
+                "inputs are already RadioTensor objects."
+            )
         return samples
 
     if isinstance(tensor, RadioTensor):
+        if axis_names is not None or metadata is not None:
+            raise ValueError(
+                "datasets.from_tensor(...) does not accept axis_names or metadata when "
+                "input is already a RadioTensor."
+            )
         leading_axis = tensor.axis_schema.axes[0] if tensor.axis_schema.axes else None
         if leading_axis in {"sample", "item", "batch"}:
             return [_slice_batched_radiotensor(tensor, idx) for idx in range(int(tensor.shape[0]))]
@@ -164,15 +206,20 @@ def radiotensor_samples_from_tensor_input(
 
     if not torch.is_tensor(tensor):
         raise TypeError(
-            "dataset.from_tensor expects RadioTensor, torch.Tensor, or a sequence of RadioTensor samples, "
+            "dataset.from_tensor expects RadioTensor, "
+            "torch.Tensor, or a sequence of RadioTensor samples, "
             f"got {type(tensor)!r}"
         )
     if tensor.ndim < 2:
         raise ValueError("Plain torch.Tensor input must have a leading sample axis")
     if axis_names is None:
-        raise ValueError("axis_names are required when dataset.from_tensor receives a plain torch.Tensor")
+        raise ValueError(
+            "axis_names are required when dataset.from_tensor receives a plain torch.Tensor"
+        )
 
-    axis_tuple = tuple(str(axis_name) for axis_name in axis_names)
+    if isinstance(axis_names, (str, bytes)):
+        raise TypeError("axis_names must be an iterable of names, not a string")
+    axis_tuple = AxisSchema(tuple(axis_names)).axes
     if len(axis_tuple) == tensor.ndim:
         if axis_tuple[0] not in {"sample", "item", "batch"}:
             raise ValueError(

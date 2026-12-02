@@ -74,6 +74,28 @@ def _default_subcarrier_index(tensor: RadioTensor) -> int:
     return 0
 
 
+def _slice_wifi_tensor(
+    tensor: RadioTensor,
+    *,
+    selections: dict[str, int | None],
+) -> tuple[np.ndarray, tuple[str, ...], dict[str, int]]:
+    array, axis_names = _prepare_csi_array(tensor)
+    chosen: dict[str, int] = {}
+    for axis_name, raw_index in selections.items():
+        if axis_name not in axis_names:
+            continue
+        axis_idx = axis_names.index(axis_name)
+        idx = (
+            _default_subcarrier_index(tensor)
+            if axis_name == "subc" and raw_index is None
+            else _resolve_axis_index(axis_name, array.shape[axis_idx], raw_index)
+        )
+        idx = _resolve_axis_index(axis_name, array.shape[axis_idx], idx)
+        array, axis_names = _select_axis(array, axis_names, axis_name, idx)
+        chosen[axis_name] = idx
+    return array, axis_names, chosen
+
+
 def plot_csi_amplitude_by_subcarrier(
     tensor: RadioTensor,
     *,
@@ -86,35 +108,11 @@ def plot_csi_amplitude_by_subcarrier(
     title: str | None = None,
 ) -> tuple[Any, Any]:
     """Plot CSI amplitude against the subcarrier coordinate for one time slice."""
-
     _ensure_axes_present(tensor, "time", "subc")
-    array, axis_names = _prepare_csi_array(tensor)
-
-    if "tx" in axis_names:
-        axis_idx = axis_names.index("tx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "tx",
-            _resolve_axis_index("tx", array.shape[axis_idx], tx_index),
-        )
-    if "rx" in axis_names:
-        axis_idx = axis_names.index("rx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "rx",
-            _resolve_axis_index("rx", array.shape[axis_idx], rx_index),
-        )
-
-    time_axis_idx = axis_names.index("time")
-    array, axis_names = _select_axis(
-        array,
-        axis_names,
-        "time",
-        _resolve_axis_index("time", array.shape[time_axis_idx], time_index),
+    array, axis_names, chosen = _slice_wifi_tensor(
+        tensor,
+        selections={"tx": tx_index, "rx": rx_index, "time": time_index},
     )
-
     if axis_names != ("subc",):
         raise ValueError(
             "plot_csi_amplitude_by_subcarrier expected a single remaining 'subc' axis after "
@@ -123,10 +121,9 @@ def plot_csi_amplitude_by_subcarrier(
 
     subc_values, subc_label = get_wifi_subcarrier_axis_info(tensor, unit=subc_unit)
     time_values, time_label = _axis_label_or_default(tensor, "time")
-    selected_time_value = time_values[_resolve_axis_index("time", len(time_values), time_index)]
+    selected_time_value = time_values[chosen["time"]]
 
-    created_fig = ax is None
-    if created_fig:
+    if ax is None:
         fig, ax = plt.subplots(figsize=(7, 4))
     else:
         fig = ax.figure
@@ -135,8 +132,7 @@ def plot_csi_amplitude_by_subcarrier(
     ax.set_xlabel(subc_label)
     ax.set_ylabel("CSI amplitude")
     ax.set_title(
-        title
-        or f"CSI amplitude at {time_label}={_format_coord_value(selected_time_value)}"
+        title or f"CSI amplitude at {time_label}={_format_coord_value(selected_time_value)}"
     )
     if label is not None:
         ax.legend()
@@ -150,46 +146,16 @@ def plot_csi_amplitude_over_time(
     subc_index: int | None = None,
     tx_index: int | None = 0,
     rx_index: int | None = 0,
-    subc_unit: str = "index",
     ax: Any | None = None,
     label: str | None = None,
     title: str | None = None,
 ) -> tuple[Any, Any]:
     """Plot CSI amplitude against the time coordinate for one subcarrier trace."""
-
     _ensure_axes_present(tensor, "time")
-    array, axis_names = _prepare_csi_array(tensor)
-
-    selected_subc_index = subc_index
-    if "subc" in axis_names:
-        axis_idx = axis_names.index("subc")
-        if selected_subc_index is None:
-            selected_subc_index = _default_subcarrier_index(tensor)
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "subc",
-            _resolve_axis_index("subc", array.shape[axis_idx], selected_subc_index),
-        )
-
-    if "tx" in axis_names:
-        axis_idx = axis_names.index("tx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "tx",
-            _resolve_axis_index("tx", array.shape[axis_idx], tx_index),
-        )
-
-    if "rx" in axis_names:
-        axis_idx = axis_names.index("rx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "rx",
-            _resolve_axis_index("rx", array.shape[axis_idx], rx_index),
-        )
-
+    array, axis_names, chosen = _slice_wifi_tensor(
+        tensor,
+        selections={"subc": subc_index, "tx": tx_index, "rx": rx_index},
+    )
     if axis_names != ("time",):
         raise ValueError(
             "plot_csi_amplitude_over_time expected a single remaining 'time' axis after "
@@ -198,8 +164,7 @@ def plot_csi_amplitude_over_time(
 
     time_values, time_label = _axis_label_or_default(tensor, "time")
 
-    created_fig = ax is None
-    if created_fig:
+    if ax is None:
         fig, ax = plt.subplots(figsize=(7, 4))
     else:
         fig = ax.figure
@@ -207,11 +172,9 @@ def plot_csi_amplitude_over_time(
     ax.plot(time_values, array, linewidth=2.0, label=label)
     ax.set_xlabel(time_label)
     ax.set_ylabel("CSI amplitude")
-    if title is None and "subc" in tensor.axis_schema.axes:
-        subc_values, _ = get_wifi_subcarrier_axis_info(tensor, unit=subc_unit)
-        selected_value = subc_values[
-            _resolve_axis_index("subc", len(subc_values), selected_subc_index)
-        ]
+    if title is None and "subc" in chosen:
+        subc_values, _ = get_wifi_subcarrier_axis_info(tensor, unit="index")
+        selected_value = subc_values[chosen["subc"]]
         title = f"CSI amplitude over time at subc={_format_coord_value(selected_value)}"
     ax.set_title(title or "CSI amplitude over time")
     if label is not None:
@@ -226,48 +189,18 @@ def plot_csi_stft_spectrogram(
     subc_index: int | None = None,
     tx_index: int | None = 0,
     rx_index: int | None = 0,
-    subc_unit: str = "index",
     freq_limit_hz: float | None = None,
     fftshift: bool = True,
     cmap: str = "magma",
     ax: Any | None = None,
     title: str | None = None,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any]:
     """Plot one STFT spectrogram using metadata-backed frame/frequency axes."""
-
     _ensure_axes_present(tensor, "freq", "frame")
-    array, axis_names = _prepare_csi_array(tensor)
-
-    selected_subc_index = subc_index
-    if "subc" in axis_names:
-        axis_idx = axis_names.index("subc")
-        if selected_subc_index is None:
-            selected_subc_index = _default_subcarrier_index(tensor)
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "subc",
-            _resolve_axis_index("subc", array.shape[axis_idx], selected_subc_index),
-        )
-
-    if "tx" in axis_names:
-        axis_idx = axis_names.index("tx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "tx",
-            _resolve_axis_index("tx", array.shape[axis_idx], tx_index),
-        )
-
-    if "rx" in axis_names:
-        axis_idx = axis_names.index("rx")
-        array, axis_names = _select_axis(
-            array,
-            axis_names,
-            "rx",
-            _resolve_axis_index("rx", array.shape[axis_idx], rx_index),
-        )
-
+    array, axis_names, chosen = _slice_wifi_tensor(
+        tensor,
+        selections={"subc": subc_index, "tx": tx_index, "rx": rx_index},
+    )
     if set(axis_names) != {"freq", "frame"}:
         raise ValueError(
             "plot_csi_stft_spectrogram expected only 'freq' and 'frame' axes after selection, "
@@ -300,8 +233,7 @@ def plot_csi_stft_spectrogram(
         plot_array = plot_array[sort_order, :]
         freq_values = freq_values[sort_order]
 
-    created_fig = ax is None
-    if created_fig:
+    if ax is None:
         fig, ax = plt.subplots(figsize=(7, 4))
     else:
         fig = ax.figure
@@ -314,12 +246,12 @@ def plot_csi_stft_spectrogram(
             and np.issubdtype(freq_values.dtype, np.number)
             and np.issubdtype(frame_values.dtype, np.number)
         ):
-            extent = [
+            extent = (
                 float(frame_values[0]),
                 float(frame_values[-1]),
                 float(freq_values[0]),
                 float(freq_values[-1]),
-            ]
+            )
 
     image = ax.imshow(
         plot_array,
@@ -331,16 +263,14 @@ def plot_csi_stft_spectrogram(
     ax.set_xlabel(frame_label)
     ax.set_ylabel(freq_label)
 
-    if title is None and "subc" in tensor.axis_schema.axes:
-        subc_values, _ = get_wifi_subcarrier_axis_info(tensor, unit=subc_unit)
-        selected_value = subc_values[
-            _resolve_axis_index("subc", len(subc_values), selected_subc_index)
-        ]
+    if title is None and "subc" in chosen:
+        subc_values, _ = get_wifi_subcarrier_axis_info(tensor, unit="index")
+        selected_value = subc_values[chosen["subc"]]
         title = f"STFT spectrogram at subc={_format_coord_value(selected_value)}"
     ax.set_title(title or "STFT spectrogram")
     fig.colorbar(image, ax=ax)
     fig.tight_layout()
-    return fig, ax, image
+    return fig, ax
 
 
 __all__ = [

@@ -13,7 +13,10 @@ from octosense.specs.schemas.runtime import RuntimeSpec
 def apply_defaults(spec: BenchmarkSpec) -> BenchmarkSpec:
     """Clone a benchmark spec and backfill omitted canonical defaults."""
 
-    resolved = BenchmarkSpec.from_dict(spec.to_dict())
+    payload = spec.to_dict()
+    if isinstance(payload.get("api_version"), str) and not str(payload["api_version"]).strip():
+        payload["api_version"] = DEFAULT_BENCHMARK_API_VERSION
+    resolved = BenchmarkSpec.from_dict(payload)
     if not resolved.api_version.strip():
         resolved.api_version = DEFAULT_BENCHMARK_API_VERSION
     if not resolved.kind.strip():

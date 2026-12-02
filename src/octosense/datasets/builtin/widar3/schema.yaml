@@ -1,6 +1,36 @@
 schema_version: 1
 dataset_id: widar3
 fields:
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      user_id: subject_id
+      subject: subject_id
+      room: room_id
+      environment: room_id
+      label_id: label
+      gesture_name: label_name
+      trial: repeat_id
+      file_path: relative_path
+      upstream_empty_count: upstream_empty_file_count
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  source_issue_metadata:
+    source_status: Local observation only; empty, partially_empty, missing, partially_missing, present or uninspected. Present means nonzero bytes, not decoded or validated.
+    source_bytes: Observed byte count when available; null means not inspected or missing.
+    upstream_source_status: Known published empty source, partially_empty for mixed nodes, or not_recorded. This does not assert the current local copy is empty.
+    upstream_source_evidence: Known source identities and dated evidence. publisher_archive_entry_size and publisher_tree_entry_size are explicit publisher size declarations; independent_publisher_payload is a separately downloaded payload observation.
+    source_declared_bytes: Optional ordered sizes from an existing source manifest; not a local file observation.
+    inspection_scope: Raw CSI ordinary sources are not newly scanned; known defect candidates use cached stat. BVP observes each container size and MAT variable header with a per-process source-stat cache; header inspection does not validate numeric payloads.
+    source_payload_status: BVP container/header result; empty_container, zero_observations, observations_present, header_unreadable, missing_variable or invalid_shape.
+    source_array_shape: BVP velocity_spectrum_ro shape stored in the MAT header, before any singleton normalization.
+    source_observation_status: BVP local MAT header observation state; empty, present or uninspected.
+    source_observation_count: BVP timestamp count from the actual MAT header; exact 20x20 means one implicit trailing timestamp, and 20x20x0 means no observations.
+    source_shape_normalization: BVP implicit_trailing_singleton for stored 20x20; none for explicit time axes.
+    upstream_observation_status: BVP empty only when the current payload SHA matches a separately parsed and publisher-range-verified zero-observation MAT; recorded_empty_local_mismatch otherwise, or not_recorded.
+    upstream_observation_evidence: BVP source URL, archive member, actual payload SHA, archive inventory JSON hash, and matching publisher HTTP range receipt. Nonempty MAT zero observations are separate from byte-empty source evidence.
   summary: WiFi CSI gesture recognition dataset with canonical Widar3 capture naming.
   rf_profile:
     modality: wifi
@@ -18,37 +48,61 @@ fields:
     capture_device: IWL5300
     reader_id: wifi/iwl5300
     axis_schema:
-      - time
-      - subc
-      - tx
-      - rx
+    - time
+    - subc
+    - tx
+    - rx
     fixed_dims:
       subc: 30
       tx: 1
       rx: 3
     coord_units:
       time: s
-      subc: Hz
-  gesture_map:
-    1: Slide
-    2: Push&Pull
-    3: Clap
-    4: Sweep
-    5: Draw-Zigzag(Horizontal)
-    6: Draw-O(Horizontal)
-    7: Draw-N(Horizontal)
-    8: Draw-Rectangle(Horizontal)
-    9: Draw-Triangle(Horizontal)
-    10: Draw-Zigzag(Vertical)
-    11: Draw-N(Vertical)
-    12: Draw-4
-    13: Draw-5
-    14: Draw-7
-    15: Draw-3
-    16: Draw-2
-    17: Draw-9
-    18: Draw-1
-    19: Draw-0
-    20: Draw-6
-    21: Draw-8
-    22: Draw-O(Vertical)
+      subc: index
+  gesture_map: {label_file: gesture22-label.yaml, format: id_to_name, start_index: 1}
+  evaluation_profiles:
+  - id: iwl5300-csi
+    selectors:
+      modality: wifi
+      variant:
+      - full
+      - sample
+      representation: raw_csi
+    expected:
+      signal_modality: wifi
+      capture_device: IWL5300
+      reader_id: wifi/iwl5300
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      fixed_dims:
+        subc: 30
+        tx: 1
+        rx: 3
+      coord_units:
+        time: s
+        subc: index
+    basis: All official CSI populations use IWL5300Reader without preprocessing.
+  - id: official-bvp
+    selectors:
+      modality: wifi
+      variant:
+      - full
+      representation: bvp
+    expected:
+      signal_modality: wifi
+      reader_id: widar3/bvp
+      axis_schema:
+      - velocity_x_bin
+      - velocity_y_bin
+      - time_bin
+      fixed_dims:
+        velocity_x_bin: 20
+        velocity_y_bin: 20
+    basis: Author BVP matrix stores x-velocity bins, y-velocity bins, and time in
+      20 x 20 x T. Source velocity_spectrum_ro values preserved; no unverified physical
+      coordinates synthesized. Exact stored 20x20 matrices retain all values and gain
+      the implicit trailing time dimension T=1 specified by the author format and
+      MATLAB trailing-singleton semantics; no empty-axis samples are discarded.

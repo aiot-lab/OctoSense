@@ -1,0 +1,15 @@
+name: random
+default: false
+description: Deterministic 60/10/30 random split over non-empty recordings (seed 41).
+strategy: ratio
+optional_fields:
+- source_status
+where:
+  source_status:
+    - present
+method: random
+fractions:
+  train: 0.6
+  val: 0.1
+  test: 0.3
+seed: 41

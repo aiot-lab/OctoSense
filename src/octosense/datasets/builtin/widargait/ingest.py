@@ -1,464 +1,228 @@
-"""Ingest owner for the WidarGait builtin dataset."""
+"""Raw-directory population dataset for WidarGait (original Intel 5300 CSI)."""
 
 from __future__ import annotations
 
-import csv
-import warnings
-from dataclasses import dataclass
-from functools import lru_cache
+import re
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from torch.utils.data import Dataset
 
-from octosense.datasets.base import resolve_declared_variant
-from octosense.datasets.catalog import DatasetCard, get_dataset_card, get_dataset_schema_fields
-from octosense.datasets.core.schema import DatasetMetadata
-from octosense.io import readers as io_readers
+from octosense.core.describe import DescribeNode
+from octosense.datasets.card import resolve_sources
+from octosense.datasets.catalog import get_dataset_card, list_dataset_binding_ids
+from octosense.datasets.core.member_fields import metadata_int
+from octosense.datasets.core.schema import builtin_dataset_metadata
+from octosense.datasets.core.source_issues import SourceIssueIndex
+from octosense.io import readers
 from octosense.io.tensor import RadioTensor
 
+if TYPE_CHECKING:
+    from octosense.io.readers.wifi.iwl5300.reader import IWL5300Reader
 
-@lru_cache(maxsize=1)
-def _widargait_card() -> DatasetCard:
-    return get_dataset_card("widargait")
+DATASET_ID = "widargait"
+TASK_ID = "gait/identification"
+TASK_BINDING = "gait-identification"
 
-
-def _widargait_schema_fields() -> dict[str, object]:
-    return dict(get_dataset_schema_fields("widargait"))
-
-
-def _widargait_rf_profile() -> dict[str, object]:
-    profile = _widargait_schema_fields().get("rf_profile")
-    if not isinstance(profile, dict):
-        raise ValueError("WidarGait schema.yaml must define mapping field 'rf_profile'")
-    return dict(profile)
-
-
-def _widargait_signal_profile() -> dict[str, object]:
-    payload = _widargait_schema_fields().get("signal_profile")
-    if not isinstance(payload, dict):
-        raise ValueError("WidarGait schema.yaml must define mapping field 'signal_profile'")
-    return dict(payload)
-
-
-def _require_string(payload: dict[str, object], key: str, *, owner: str) -> str:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define non-empty field '{key}'")
-    return str(value)
-
-
-def _require_float(payload: dict[str, object], key: str, *, owner: str) -> float:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define numeric field '{key}'")
-    return float(value)
-
-
-def _widargait_resolved_variant(variant: str | None) -> str:
-    return resolve_declared_variant(
-        variant,
-        supported_variants=list(
-            _widargait_card().supported_variants or tuple(_widargait_card().variants)
-        ),
-        owner="WidarGait",
-    )
-
-
-def _widargait_variant_payload(variant: str) -> dict[str, object]:
-    payload = _widargait_card().variants.get(variant)
-    if isinstance(payload, dict):
-        return payload
-    lowered = variant.lower()
-    for key, value in _widargait_card().variants.items():
-        if key.lower() == lowered and isinstance(value, dict):
-            return value
-    available = ", ".join(sorted(_widargait_card().variants))
-    raise ValueError(
-        f"Unsupported WidarGait variant '{variant}'. Available variants: {available}"
-    )
-
-
-WIDARGAIT_CENTER_FREQ = _require_float(
-    _widargait_rf_profile(),
-    "center_freq_hz",
-    owner="WidarGait schema.yaml rf_profile",
+_PACKAGED_SOURCE_ISSUES = Path(__file__).parent / "sources" / "source_issues.json"
+_FILENAME_PATTERN = re.compile(
+    r"user(?P<user>\d+)-(?P<track>\d+)-(?P<repeat>\d+)-r(?P<rx>\d+)\.dat"
 )
-WIDARGAIT_BANDWIDTH = _require_float(
-    _widargait_rf_profile(),
-    "bandwidth_hz",
-    owner="WidarGait schema.yaml rf_profile",
-)
-WIDARGAIT_NOMINAL_SAMPLE_RATE = _require_float(
-    _widargait_rf_profile(),
-    "nominal_sample_rate_hz",
-    owner="WidarGait schema.yaml rf_profile",
-)
+_DATE_DIR_PATTERN = re.compile(r"\d{8}(?:_sup)?")
 
 
-def _widargait_runtime_profile(variant: str) -> dict[str, object]:
-    payload = _widargait_variant_payload(variant).get("runtime_profile", {})
-    if not isinstance(payload, dict):
-        return {}
-    return payload
+class OfficialRawDataset(Dataset[tuple[RadioTensor, int]]):
+    """Index publisher ``userN-track-repeat-rX.dat`` captures by filename identity.
 
-
-def _widargait_reader_payload(variant: str) -> dict[str, object]:
-    payload = _widargait_variant_payload(variant).get("reader", {})
-    if not isinstance(payload, dict):
-        return {}
-    return payload
-
-
-def _widargait_paths_payload(variant: str) -> dict[str, object]:
-    payload = _widargait_variant_payload(variant).get("paths", {})
-    if not isinstance(payload, dict):
-        return {}
-    return payload
-
-
-def _widargait_target_length(variant: str) -> int:
-    payload = _widargait_runtime_profile(variant)
-    value = payload.get("target_length")
-    if value in {None, ""}:
-        raise ValueError(f"WidarGait variant '{variant}' is missing runtime_profile.target_length")
-    return int(value)
-
-
-def _widargait_channel(variant: str) -> int:
-    payload = _widargait_reader_payload(variant)
-    value = payload.get("channel")
-    if value in {None, ""}:
-        raise ValueError(f"WidarGait variant '{variant}' is missing reader.channel")
-    return int(value)
-
-
-def _widargait_required_path(variant: str, key: str) -> str:
-    payload = _widargait_paths_payload(variant)
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"WidarGait variant '{variant}' is missing paths.{key}")
-    return str(value)
-
-
-def _widargait_signal_modality() -> str:
-    return _require_string(
-        _widargait_signal_profile(),
-        "signal_modality",
-        owner="WidarGait schema.yaml signal_profile",
-    )
-
-
-def _widargait_device_type() -> str:
-    return _require_string(
-        _widargait_signal_profile(),
-        "device_type",
-        owner="WidarGait schema.yaml signal_profile",
-    )
-
-
-def _widargait_capture_device() -> str:
-    return _require_string(
-        _widargait_signal_profile(),
-        "capture_device",
-        owner="WidarGait schema.yaml signal_profile",
-    )
-
-
-def _augment_widargait_sample_metadata(
-    signal: RadioTensor,
-    sample: WidarGaitSample,
-    *,
-    sample_path: Path,
-) -> RadioTensor:
-    return signal.with_metadata_updates(
-        extra_defaults={
-            "dataset": _widargait_card().dataset_id,
-            "sample_id": sample.sample_id(),
-            "sample_path": str(sample_path),
-        }
-    )
-
-
-@dataclass(frozen=True)
-class WidarGaitSample:
-    relative_path: str
-    user_id: int
-    track_id: int
-    rep_id: int
-    rx_id: int
-    date: str
-
-    def sample_id(self) -> str:
-        return (
-            f"{self.date}|user={self.user_id}|track={self.track_id}|rep={self.rep_id}|rx={self.rx_id}"
-        )
-
-    def group_id(self) -> str:
-        return f"{self.date}|user={self.user_id}|track={self.track_id}|rep={self.rep_id}"
-
-
-class WidarGaitDataset(Dataset[tuple[RadioTensor, int]]):
-    """WidarGait dataset returning canonical ``(time, subc, tx, rx)`` RadioTensors."""
+    A sample is one complete Intel 5300 recording from one receiver. Identity
+    labels are the author's user IDs; numeric targets are ``user_id - 1``.
+    No private validity list, denoising, segmentation or benchmark split is used.
+    """
 
     def __init__(
         self,
-        dataset_path: str | Path,
+        root: str | Path,
         *,
-        variant: str | None = None,
-        users: list[int] | None = None,
-        tracks: list[int] | None = None,
-        rx_ids: list[int] | None = None,
-        target_length: int | None = None,
-        preload: bool = False,
+        variant: str = "full",
+        representation: str = "raw_csi",
+        task: str = TASK_BINDING,
+        allow_unknown_frequency: bool = True,
     ) -> None:
-        self.dataset_path = Path(dataset_path)
-        self.variant = _widargait_resolved_variant(variant)
-        self.users = users
-        self.tracks = tracks
-        self.rx_ids = rx_ids
-        self.target_length = (
-            _widargait_target_length(self.variant)
-            if target_length is None
-            else int(target_length)
+        if root is None:
+            raise ValueError("WidarGait requires an explicit dataset root path.")
+
+        card = get_dataset_card(DATASET_ID)
+        if card is None:
+            raise RuntimeError("WidarGait card is unavailable")
+        resolve_sources(
+            card,
+            variant=variant,
+            modality="wifi",
+            representation=representation,
         )
-        self.preload = preload
-        variant_payload = _widargait_variant_payload(self.variant)
-        self.reader = io_readers.load("wifi/iwl5300", channel=_widargait_channel(self.variant))
-        self.processed_reader = io_readers.load("wifi/widargait_processed")
-        self._raw_dir = _widargait_required_path(self.variant, "raw_dir").strip("/")
-        self._processed_dir = _widargait_required_path(self.variant, "processed_dir").strip("/")
-        self._metadata_csv = _widargait_required_path(self.variant, "metadata_csv")
-        self.invalid_samples: list[tuple[WidarGaitSample, str]] = []
+        supported_tasks = list_dataset_binding_ids(DATASET_ID, binding_kind="task")
+        if task not in supported_tasks:
+            raise ValueError(
+                f"Unsupported task {task!r} for dataset {DATASET_ID!r}. "
+                f"Supported tasks: {list(supported_tasks)}"
+            )
 
-        self.samples = self._filter_invalid_samples(self._load_samples())
-        if not self.samples:
-            raise ValueError("No WidarGait samples matched the requested filters")
+        self.variant = variant
+        self.representation = representation
+        self.task = task
+        self.root = Path(root)
+        if (self.root / "CSI").is_dir():
+            self.root = self.root / "CSI"
 
-        unique_users = sorted({sample.user_id for sample in self.samples})
-        self.label_mapping = {f"user{user_id}": idx for idx, user_id in enumerate(unique_users)}
-        self._dataset_metadata = DatasetMetadata(
+        self.rows: list[dict[str, object]] = []
+        self._paths: list[Path] = []
+        self._group_ids: list[str] = []
+        issues = SourceIssueIndex(_PACKAGED_SOURCE_ISSUES)
+        seen: set[str] = set()
+        for path in sorted(self.root.rglob("*.dat")):
+            match = _FILENAME_PATTERN.fullmatch(path.name)
+            if not match:
+                raise ValueError(f"Invalid WidarGait recording filename: {path.name}")
+            values = {key: int(value) for key, value in match.groupdict().items()}
+            if (
+                any(value < 1 for value in values.values())
+                or values["user"] > 11
+                or values["track"] > 6
+                or values["rx"] > 6
+            ):
+                raise ValueError(f"Invalid WidarGait recording identity: {path.name}")
+            date = next(
+                (
+                    part
+                    for part in (*path.relative_to(self.root).parts, self.root.name)
+                    if _DATE_DIR_PATTERN.fullmatch(part)
+                ),
+                None,
+            )
+            if date is None:
+                raise ValueError(f"Keep the publisher's date directory for {path.name}.")
+            date = date[:8]
+            sample_id = f"{date}/user{values['user']}/{path.name}"
+            if sample_id in seen:
+                raise ValueError(f"Duplicate WidarGait source identity: {sample_id}")
+            seen.add(sample_id)
+            self._paths.append(path)
+            self._group_ids.append(
+                f"{date}|user={values['user']}|track={values['track']}|repeat={values['repeat']}"
+            )
+            self.rows.append(
+                {
+                    "sample_id": sample_id,
+                    **issues.metadata([(sample_id, path)], sizes=[path.stat().st_size]),
+                    "date": date,
+                    "user_id": values["user"],
+                    "track_id": values["track"],
+                    "rep_id": values["repeat"],
+                    "direction": "forward" if values["repeat"] % 2 else "reverse",
+                    "rx_id": values["rx"],
+                    "label_name": f"user{values['user']}",
+                    "label": values["user"] - 1,
+                }
+            )
+        if not self.rows:
+            raise ValueError("No original userN-track-repeat-rX.dat gait recordings found.")
+
+        self.reader: IWL5300Reader = cast(
+            "IWL5300Reader",
+            readers.load(
+                "wifi/iwl5300",
+                allow_unknown_frequency=allow_unknown_frequency,
+            ),
+        )
+        self.dataset_metadata = builtin_dataset_metadata(
+            DATASET_ID,
+            modalities=("wifi",),
             name="WidarGait",
-            sample_count=len(self.samples),
-            users=unique_users,
-            gestures=[f"user{user_id}" for user_id in unique_users],
-            collection_dates=sorted({sample.date for sample in self.samples}),
-            device_type=_widargait_device_type(),
-            center_freq=WIDARGAIT_CENTER_FREQ,
-            bandwidth=WIDARGAIT_BANDWIDTH,
-            nominal_sample_rate=WIDARGAIT_NOMINAL_SAMPLE_RATE,
+            sample_count=len(self.rows),
+            users=sorted({metadata_int(row["user_id"]) for row in self.rows}),
+            collection_dates=sorted({str(row["date"]) for row in self.rows}),
+            device_type="IWL5300",
             extra={
-                "tracks": sorted({sample.track_id for sample in self.samples}),
-                "invalid_sample_count": len(self.invalid_samples),
                 "variant": self.variant,
-                "variant_description": variant_payload.get("description"),
-                "target_length": self.target_length,
-                "reader_channel": _widargait_channel(self.variant),
+                "representation": self.representation,
+                "task": self.task,
+                "source_layout": "official_raw",
+                "sample_unit": "receiver_recording",
+                "label_source": "README_Gait.pdf page 1 filename user ID",
             },
         )
-        self._cache: list[RadioTensor | None] | None = None
-        if preload:
-            self._cache = [self._load_radiotensor(sample) for sample in self.samples]
-
-    def _load_samples(self) -> list[WidarGaitSample]:
-        meta_path = self.dataset_path / self._metadata_csv
-        if not meta_path.exists():
-            raise FileNotFoundError(f"metas.csv not found at {meta_path}")
-
-        samples: list[WidarGaitSample] = []
-        with open(meta_path, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                user_id = int(row["user_id"])
-                track_id = int(row["track_id"])
-                rx_id = int(row["rx_id"])
-                if self.users is not None and user_id not in self.users:
-                    continue
-                if self.tracks is not None and track_id not in self.tracks:
-                    continue
-                if self.rx_ids is not None and rx_id not in self.rx_ids:
-                    continue
-
-                file_name = row["file_name"].strip()
-                date = (
-                    Path(file_name).parts[0]
-                    if "/" in file_name
-                    else Path(file_name).stem.split("-")[0]
-                )
-                samples.append(
-                    WidarGaitSample(
-                        relative_path=str(Path(self._raw_dir) / file_name),
-                        user_id=user_id,
-                        track_id=track_id,
-                        rep_id=int(row["rep_id"]),
-                        rx_id=rx_id,
-                        date=date,
-                    )
-                )
-        return samples
-
-    def _processed_path(self, sample: WidarGaitSample) -> Path:
-        relative = Path(sample.relative_path)
-        relative_parts = relative.parts
-        if relative_parts and relative_parts[0] == self._raw_dir:
-            relative = Path(*relative_parts[1:])
-        return self.dataset_path / self._processed_dir / relative.with_suffix(".npy")
-
-    def _raw_path(self, sample: WidarGaitSample) -> Path:
-        return self.dataset_path / sample.relative_path
-
-    def _validate_raw_sample(self, sample: WidarGaitSample) -> str | None:
-        processed = self._processed_path(sample)
-        if processed.exists():
-            return None
-
-        raw_path = self._raw_path(sample)
-        try:
-            size_bytes = raw_path.stat().st_size
-        except FileNotFoundError:
-            return f"missing raw CSI file: {raw_path}"
-        except OSError as exc:
-            return f"failed to stat raw CSI file: {exc}"
-
-        if size_bytes < 3:
-            return f"raw CSI file too short: {size_bytes} bytes"
-
-        is_valid, error = self.reader.validate_format(raw_path)
-        if not is_valid:
-            return error or "raw CSI file failed IWL5300 format validation"
-        return None
-
-    def _filter_invalid_samples(self, samples: list[WidarGaitSample]) -> list[WidarGaitSample]:
-        valid_samples: list[WidarGaitSample] = []
-        invalid_samples: list[tuple[WidarGaitSample, str]] = []
-
-        for sample in samples:
-            reason = self._validate_raw_sample(sample)
-            if reason is None:
-                valid_samples.append(sample)
-            else:
-                invalid_samples.append((sample, reason))
-
-        self.invalid_samples = invalid_samples
-        if invalid_samples:
-            preview = ", ".join(
-                f"{sample.sample_id()} [{reason}]" for sample, reason in invalid_samples[:3]
-            )
-            warnings.warn(
-                "Skipped "
-                f"{len(invalid_samples)} invalid WidarGait raw samples before training. "
-                f"Examples: {preview}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        return valid_samples
-
-    def _load_processed_tensor(self, sample: WidarGaitSample) -> RadioTensor | None:
-        processed = self._processed_path(sample)
-        if not processed.exists():
-            return None
-        return self.processed_reader.read(
-            processed,
-            sample_id=sample.sample_id(),
-            dataset_name=_widargait_card().dataset_id,
-            signal_modality=_widargait_signal_modality(),
-            capture_device=_widargait_capture_device(),
-            center_freq_hz=WIDARGAIT_CENTER_FREQ,
-            bandwidth_hz=WIDARGAIT_BANDWIDTH,
-            sample_rate_hz=WIDARGAIT_NOMINAL_SAMPLE_RATE,
-        )
-
-    def _load_radiotensor(self, sample: WidarGaitSample) -> RadioTensor:
-        rt = self._load_processed_tensor(sample)
-        if rt is None:
-            full_path = self._raw_path(sample)
-            rt = self.reader.read(str(full_path))
-            return _augment_widargait_sample_metadata(rt, sample, sample_path=full_path)
-        return rt
 
     def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(self, idx: int) -> tuple[RadioTensor, int]:
-        rt = (
-            self._cache[idx]
-            if self._cache is not None
-            else self._load_radiotensor(self.samples[idx])
-        )
-        if rt is None:
-            raise RuntimeError(f"Failed to load WidarGait sample {self.samples[idx].sample_id()}")
-        label = self.label_mapping[f"user{self.samples[idx].user_id}"]
-        return rt, label
-
-    def get_labels(self) -> list[int]:
-        return [self.label_mapping[f"user{sample.user_id}"] for sample in self.samples]
-
-    def get_label_mapping(self) -> dict[str, int]:
-        return self.label_mapping.copy()
-
-    def get_sample(self, idx: int) -> WidarGaitSample:
-        return self.samples[idx]
-
-    def get_sample_id(self, idx: int) -> str:
-        return self.samples[idx].sample_id()
-
-    def get_group_id(self, idx: int) -> str:
-        return self.samples[idx].group_id()
+        """Return the number of source-defined samples."""
+        return len(self.rows)
 
     def metadata_rows(self) -> list[dict[str, object]]:
-        return [
-            {
-                "sample_index": int(index),
-                "sample_id": sample.sample_id(),
-                "sample_group_id": sample.group_id(),
-                "user_id": int(sample.user_id),
-                "track_id": int(sample.track_id),
-                "rep_id": int(sample.rep_id),
-                "rx_id": int(sample.rx_id),
-                "date": str(sample.date),
-                "label": int(self.label_mapping[f"user{sample.user_id}"]),
-            }
-            for index, sample in enumerate(self.samples)
-        ]
+        """Return source identities and label provenance without decoding signals."""
+        return [dict(row) for row in self.rows]
 
-    def sample_describe_tree(self):
-        sample = self._cache[0] if self._cache is not None else self._load_radiotensor(self.samples[0])
-        return sample.describe_tree().with_name("sample")
+    def sample_descriptors(self) -> list[dict[str, object]]:
+        """Expose original identities without decoding sample payloads."""
+        return self.metadata_rows()
 
-    @property
-    def dataset_metadata(self) -> DatasetMetadata:
-        return self._dataset_metadata
+    def sample_describe_tree(self) -> DescribeNode:
+        """Describe source axes without opening any signal file."""
+        return DescribeNode(
+            kind="dataset_sample_schema",
+            name="sample",
+            fields={
+                "dataset": DATASET_ID,
+                "modality": "wifi",
+                "variant": self.variant,
+                "representation": self.representation,
+                "sample_unit": "receiver_recording",
+                "axes": ["time", "subc", "tx", "rx"],
+                "shape": ["variable", 30, 1, 3],
+                "reader_id": "wifi/iwl5300",
+            },
+        )
 
-    @property
-    def dataset_card(self) -> DatasetCard:
-        return get_dataset_card("widargait")
+    def get_label_mapping(self) -> dict[str, int]:
+        """Return source label names mapped to stable integer targets."""
+        return {
+            str(row["label_name"]): metadata_int(row["label"])
+            for row in sorted(self.rows, key=lambda item: metadata_int(item["label"]))
+        }
+
+    def get_labels(self) -> list[int]:
+        """Return targets aligned with the source sample index."""
+        return [metadata_int(row["label"]) for row in self.rows]
+
+    def get_sample_id(self, index: int) -> str:
+        """Return the stable sample identifier at dataset position ``index``."""
+        return str(self.rows[index]["sample_id"])
+
+    def get_group_id(self, index: int) -> str:
+        """Return the acquisition group identifier at dataset position ``index``."""
+        return self._group_ids[index]
+
+    def __getitem__(self, index: int) -> tuple[RadioTensor, int]:
+        """Decode one indexed signal and return its source-defined target."""
+        row = self.rows[index]
+        if row["source_bytes"] == 0:
+            raise ValueError(f"Empty official WidarGait recording: {row['sample_id']}")
+        signal = self.reader.read(self._paths[index])
+        signal.metadata.extra.update(row)
+        return signal, metadata_int(row["label"])
 
 
-def load_widargait_dataset(
-    dataset_path: str | Path,
-    *,
-    variant: str | None = None,
-    users: list[int] | None = None,
-    tracks: list[int] | None = None,
-    rx_ids: list[int] | None = None,
-    target_length: int | None = None,
-    preload: bool = False,
-) -> WidarGaitDataset:
-    return WidarGaitDataset(
-        dataset_path,
-        variant=variant,
-        users=users,
-        tracks=tracks,
-        rx_ids=rx_ids,
-        target_length=target_length,
-        preload=preload,
-    )
+WidarGaitDataset = OfficialRawDataset
+
+
+def load_widargait_dataset(root: str | Path, **kwargs: Any) -> OfficialRawDataset:
+    """Construct the original-source WidarGait dataset owner."""
+    return OfficialRawDataset(root, **kwargs)
 
 
 __all__ = [
-    "WIDARGAIT_BANDWIDTH",
-    "WIDARGAIT_CENTER_FREQ",
-    "WIDARGAIT_NOMINAL_SAMPLE_RATE",
+    "DATASET_ID",
+    "TASK_BINDING",
+    "TASK_ID",
+    "OfficialRawDataset",
     "WidarGaitDataset",
-    "WidarGaitSample",
     "load_widargait_dataset",
 ]

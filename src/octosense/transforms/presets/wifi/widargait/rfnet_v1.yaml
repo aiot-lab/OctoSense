@@ -27,17 +27,19 @@ variants:
           highpass_order: 3
       - operator_id: AmplitudePhase
       - enabled_if: $apply_sample_zscore
-        operator_id: SampleZScoreNormalize
+        operator_id: Normalize
         params:
+          method: zscore
           exclude_axes:
             - feature
       - operator_id: AutoAlign
         params:
           model_or_contract: $output_contract
-          time_axis: time
-          flatten_axes:
-            - subc
-            - tx
-            - rx
-            - feature
+          axis_map:
+            time: time
+            feature:
+              - subc
+              - tx
+              - rx
+              - feature
           value: identity

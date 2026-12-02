@@ -1,0 +1,170 @@
+schema_version: 1
+dataset_id: operanet
+fields:
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      person_id: subject_id
+      room_no: room_id
+      activity: label_name
+      exp_id: experiment_id
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  summary: OPERAnet official UWB CIR CSV segments and Wi-Fi CSI activity segments.
+  official_csv_annotation_policy:
+    source_url: https://www.nature.com/articles/s41597-022-01573-2
+    paper_protocol: Author HAR baseline uses six actions with Wi-Fi, Kinect and PWR; this framework activity view additionally retains noactivity and supports UWB.
+    selected_labels: {label_file: activity-label.yaml}
+    semantics: noactivity is a participant at rest between activities, not empty-room background; liedown is lying down, not a falling annotation.
+    excluded_metadata: DatasetView.dataset_metadata.extra.excluded_source_annotations retains each excluded directed-link annotation run with raw label, person, room, source path, timestamp bounds, packet count and lossless source_row_ranges [start, stop, step] in zero-based CSV data rows with exclusive stop. Background, crowd-counting annotations and unknown source labels are never mapped to activity targets.
+    source_counts: source_activity_packet_counts counts all original labels before task selection; source_file_inventory and excluded_source_packet_count preserve task coverage bounds.
+    cir_values: Publisher-stored complex values parsed without additional normalization or inferred physical units; retained timestamps do not imply uniform sampling.
+    random_access: Byte offsets are indexed in source CSV order with standard CSV quoted/multiline parsing. Reads seek current source records and reject a changed source size or modification timestamp rather than using stale offsets.
+  rf_profiles:
+    # Acquisition declarations: original paper Table 4. The red ground-truth
+    # system is separate from these yellow/blue CIR systems.
+    uwb1:
+      signal_modality: uwb
+      device_type: UWB CIR sensor
+      reader_id: operanet/uwb_csv
+      center_freq_hz: 3993600000.0
+      # Nominal channel width is 1331.2 MHz, but receiver width is ~900 MHz;
+      # leave the single bandwidth field unknown rather than conflate them.
+      bandwidth_hz:
+      nominal_sample_rate_hz:
+      axis_schema: [time, cir_tap]
+      coord_units:
+        time:
+        cir_tap:
+      cir_taps: 35
+    uwb2:
+      signal_modality: uwb
+      device_type: UWB CIR sensor
+      reader_id: operanet/uwb_csv
+      center_freq_hz: 4492800000.0
+      bandwidth_hz: 499200000.0
+      nominal_sample_rate_hz:
+      axis_schema: [time, cir_tap]
+      coord_units:
+        time:
+        cir_tap:
+      cir_taps: 50
+    wificsi1:
+      signal_modality: wifi
+      device_type: OPERAnet Wi-Fi CSI sensor
+      reader_id: operanet/wifi_mat
+      center_freq_hz:
+      bandwidth_hz:
+      nominal_sample_rate_hz:
+      axis_schema: [time, subc, tx, rx]
+      time_coord_unit: s
+    wificsi2:
+      signal_modality: wifi
+      device_type: OPERAnet Wi-Fi CSI sensor
+      reader_id: operanet/wifi_mat
+      center_freq_hz:
+      bandwidth_hz:
+      nominal_sample_rate_hz:
+      axis_schema: [time, subc, tx, rx]
+      time_coord_unit: s
+  wifi_activities: {label_file: activity-label.yaml}
+  activities: {label_file: activity-label.yaml}
+  evaluation_profiles:
+  - id: uwb1_official_csv
+    selectors:
+      modality: uwb
+      variant: full
+      representation: raw_cir
+      system_id: uwb1
+      reader_id: operanet/uwb_csv
+    expected:
+      center_freq_hz: 3993600000.0
+      signal_modality: uwb
+      reader_id: operanet/uwb_csv
+      axis_schema: [time, cir_tap]
+      fixed_dims: {cir_tap: 35}
+      coord_units: {time: null, cir_tap: null}
+      nominal_sample_rate_hz: null
+      extra:
+        time_unit: packet_index
+        cir_value_unit: publisher_stored_complex
+        tap_unit: index
+    basis: >-
+      RF values are sensor-specific acquisition declarations from the original paper
+      Table 4 (https://www.nature.com/articles/s41597-022-01573-2/tables/5), not per-file calibration.
+      OfficialUWBDataset reads complex CIR values from consecutive annotated packets
+      on one directed link. Original timestamps remain in source_timestamps; the
+      reader supplies no metric coordinates or uniform sampling rate.
+    unverified:
+      bandwidth_hz: Paper Table 4 distinguishes 1331.2 MHz nominal channel width from approximately 900 MHz maximum receiver width.
+      physical_coordinates: Packet indices and CIR tap indices are not seconds or metres.
+  - id: uwb2_official_csv
+    selectors:
+      modality: uwb
+      variant: full
+      representation: raw_cir
+      system_id: uwb2
+      reader_id: operanet/uwb_csv
+    expected:
+      center_freq_hz: 4492800000.0
+      bandwidth_hz: 499200000.0
+      signal_modality: uwb
+      reader_id: operanet/uwb_csv
+      axis_schema: [time, cir_tap]
+      fixed_dims: {cir_tap: 50}
+      coord_units: {time: null, cir_tap: null}
+      nominal_sample_rate_hz: null
+      extra:
+        time_unit: packet_index
+        cir_value_unit: publisher_stored_complex
+        tap_unit: index
+    basis: >-
+      RF values are sensor-specific acquisition declarations from the original paper
+      Table 4 (https://www.nature.com/articles/s41597-022-01573-2/tables/5), not per-file calibration.
+      OfficialUWBDataset reads complex CIR values from consecutive annotated packets
+      on one directed link. Original timestamps remain in source_timestamps; the
+      reader supplies no metric coordinates or uniform sampling rate.
+    unverified:
+      physical_coordinates: Packet indices and CIR tap indices are not seconds or metres.
+  - id: wificsi1
+    selectors:
+      modality: wifi
+      variant: full
+      representation: raw_csi
+      system_id: wificsi1
+    expected:
+      signal_modality: wifi
+      reader_id: operanet/wifi_mat
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      time_coord_unit: s
+    basis: OPERAnet schema.yaml rf_profiles.wificsi1
+    unverified:
+      center_freq_hz: Not declared by this sensor profile.
+      bandwidth_hz: Not declared by this sensor profile.
+      nominal_sample_rate_hz: Not declared by this sensor profile.
+  - id: wificsi2
+    selectors:
+      modality: wifi
+      variant: full
+      representation: raw_csi
+      system_id: wificsi2
+    expected:
+      signal_modality: wifi
+      reader_id: operanet/wifi_mat
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      time_coord_unit: s
+    basis: OPERAnet schema.yaml rf_profiles.wificsi2
+    unverified:
+      center_freq_hz: Not declared by this sensor profile.
+      bandwidth_hz: Not declared by this sensor profile.
+      nominal_sample_rate_hz: Not declared by this sensor profile.

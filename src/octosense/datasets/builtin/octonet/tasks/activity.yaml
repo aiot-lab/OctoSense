@@ -1,0 +1,11 @@
+task_id: classification/activity
+label_file: full-label.yaml
+label_files:
+  tutorial: tutorial-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- subject_id
+- exp_id
+- scene_id

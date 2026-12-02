@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
-from octosense.models.weights.manifests import DEFAULT_WEIGHTS_BY_MODEL, WEIGHT_MANIFESTS, WeightManifest
+from octosense.models.weights.manifests import (
+    DEFAULT_WEIGHTS_BY_MODEL,
+    WEIGHT_MANIFESTS,
+    WeightManifest,
+)
 
 
 def get_default_weights_id(model_id: str) -> str | None:
+    """Return the catalog default weight identifier, or ``None`` if none is declared.
+
+    Args:
+        model_id (str): Registered model identifier or supported alias.
+    """
     return DEFAULT_WEIGHTS_BY_MODEL.get(model_id)
 
 
@@ -14,6 +23,13 @@ def normalize_weights_id(
     *,
     weights_id: str | None = None,
 ) -> str | None:
+    """Validate an explicit weight identifier against its owning model; preserve ``None``.
+
+    Args:
+        model_id (str): Registered model identifier or supported alias.
+        weights_id (str | None): Explicit registered pretrained-weight identifier. ``None`` keeps
+            random initialization.
+    """
     if weights_id is None:
         return None
     normalized = str(weights_id).strip()
@@ -34,6 +50,13 @@ def get_weight_manifest(
     *,
     weights_id: str | None = None,
 ) -> WeightManifest | None:
+    """Return the validated weight manifest, or ``None`` for random initialization.
+
+    Args:
+        model_id (str): Registered model identifier or supported alias.
+        weights_id (str | None): Explicit registered pretrained-weight identifier. ``None`` keeps
+            random initialization.
+    """
     normalized_weights_id = normalize_weights_id(
         model_id,
         weights_id=weights_id,
@@ -48,6 +71,13 @@ def resolve_factory_weights(
     *,
     weights_id: str | None = None,
 ) -> object | None:
+    """Return the factory-specific weight selector without downloading or loading weights.
+
+    Args:
+        model_id (str): Registered model identifier or supported alias.
+        weights_id (str | None): Explicit registered pretrained-weight identifier. ``None`` keeps
+            random initialization.
+    """
     manifest = get_weight_manifest(model_id, weights_id=weights_id)
     if manifest is None:
         return None

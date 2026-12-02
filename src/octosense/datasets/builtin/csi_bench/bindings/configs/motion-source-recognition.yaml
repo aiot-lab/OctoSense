@@ -1,7 +1,0 @@
-variant: motion-source-recognition
-variant_key: motion-source-recognition
-modality: wifi
-paths:
-  metadata_csv: metadata/sample_metadata.csv
-  label_mapping: metadata/label_mapping.json
-  splits_dir: splits

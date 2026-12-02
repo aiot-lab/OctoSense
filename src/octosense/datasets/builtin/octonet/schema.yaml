@@ -1,12 +1,250 @@
 schema_version: 1
 dataset_id: octonet
 fields:
-  summary: Large-scale multi-modal activity understanding dataset with a stable WiFi runtime surface.
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      exp_id: experiment_id
+      upstream_empty_count: upstream_empty_file_count
+      window_start: window_start_time
+      window_end: window_end_time
+      activity: label_name
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  source_issue_metadata:
+    source_status: Local observation only; empty, partially_empty, missing, partially_missing, present or uninspected. Present means nonzero bytes, not decoded or validated.
+    source_bytes: Observed byte count when available; null means not inspected or missing.
+    upstream_source_status: Known published empty source, partially_empty for mixed nodes, or not_recorded. This does not assert the current local copy is empty.
+    upstream_source_evidence: Known source identities and dated evidence. publisher_archive_entry_size and publisher_tree_entry_size are explicit publisher size declarations; independent_publisher_payload is a separately downloaded payload observation.
+    source_declared_bytes: Optional ordered sizes from an existing source manifest; not a local file observation.
+    inspection_scope: Ordinary sources are not newly scanned; known defect candidates use cached stat per dataset construction. Gait retains sizes already collected during discovery.
+  summary: Large-scale multi-modal activity understanding dataset with WiFi, mmWave, and UWB runtime surfaces.
+  whole_record_time:
+    coordinate: Source timestamp seconds minus the first source timestamp, in original packet order; negative differences are preserved.
+    source_timestamps: Original timestamp string representations, one per frame.
+    source_timestamp_seconds: Parsed source seconds, one per frame; source_timestamp_conversion documents numeric and datetime conversion semantics.
+    source_timestamp_unit: s
+    source_timestamp_negative_diff_positions: Zero-based indices of the later frame of every negative adjacent difference.
+    source_timestamp_negative_diff_count: Number of adjacent negative differences.
+    source_timestamp_status: nondecreasing or nonmonotonic; neither asserts clock synchronization or a uniform sample rate.
+    invalid_timestamps: Unparseable and nonfinite values fail with the offending frame position.
   reader_hints:
-    wifi: wifi/octonet_pickle
+    wifi: octonet/wifi_pickle
+    mmwave: octonet/vayyar
+    uwb: octonet/uwb_pickle
+  radar_sources:
+    fmcw:
+      reader_id: octonet/fmcw
+      data_path_column_template: node_{node_id}_mmWave_data_path
+      paper_device: TI IWR1843BOOST
+      representation: point_cloud
+    vayyar:
+      reader_id: octonet/vayyar
+      data_path_column_template: node_{node_id}_vayyar_data_path
+      paper_device: Vayyar IMAGEVK-74
+      representation: sfcw_complex
+  subject_identity:
+    manifest_resource: sources/subject_identity.json
+    missing_subject_column_policy: publisher_experiment_to_participant_mapping
+    unknown_experiment_policy: error
   rf_profiles:
     wifi:
-      center_freq_hz: 5200000000.0
+      center_freq_hz: null
       bandwidth_hz: 40000000.0
       capture_device: AX200
-      reader_id: wifi/octonet_pickle
+      reader_id: octonet/wifi_pickle
+      data_path_column_template: node_{node_id}_wifi_data_path
+    mmwave:
+      center_freq_hz: null
+      bandwidth_hz: null
+      capture_device: OctoNet radar (source-specific)
+      reader_id: octonet/vayyar
+      data_path_column_template: node_{node_id}_vayyar_data_path
+    uwb:
+      capture_device: OctoNet UWB (device unspecified)
+      reader_id: octonet/uwb_pickle
+      data_path_column_template: node_{node_id}_uwb_data_path
+  evaluation_profiles:
+  - id: multinode-fmcw-window
+    selectors:
+      modality: mmwave
+      sensor: fmcw
+      variant: full
+      signal_representation: multinode_fmcw_window
+    expected:
+      signal_modality: mmwave
+      axis_schema: [node, time, point, feature]
+      fixed_dims:
+        feature: 4
+      extra:
+        representation: multinode_fmcw_window
+        feature_names: [x, y, z, velocity]
+        time_alignment: ordinal_per_node_not_synchronized
+    basis: OctonetMultiNodeDataset preserves the selected FMCW source window and node order, zero-padding variable frame and point counts without sanitizing source values.
+    unverified:
+      physical_coordinates: Per-node frame positions are ordinal, not a synchronized time grid; RF and physical feature calibration are unspecified.
+      reader_id: This multi-node decoder is separate from the registered single-node readers.
+  - id: full-wifi-csi
+    selectors:
+      modality: wifi
+      variant: full
+      representation: csi
+    expected:
+      signal_modality: wifi
+      reader_id: octonet/wifi_pickle
+      capture_device: AX200
+      axis_schema: [time, subc, tx, rx]
+      fixed_dims:
+        tx: 1
+      coord_units:
+        time: s
+        subc: index
+      extra:
+        sample_granularity: whole_record
+        label_source: filename_activity
+        pilot_interpolated: false
+    basis: The package-owned manifest pins author files and their SHA-256 digests; the decoder retains complete source CSI records and source packet order. Time coordinates are source seconds minus the first timestamp, including negative differences; source_timestamp_negative_diff_positions identifies the zero-based later frame of each regression. Raw timestamp strings and converted seconds remain in signal metadata. Nonfinite or unparseable timestamps are rejected.
+    unverified:
+      rf_calibration: Per-record center frequency and bandwidth are unspecified.
+  - id: full-uwb-cir
+    selectors:
+      modality: uwb
+      variant: full
+      representation: cir
+    expected:
+      signal_modality: uwb
+      reader_id: octonet/uwb_pickle
+      axis_schema: [time, tap]
+      coord_units:
+        time: s
+        tap: index
+      extra:
+        sample_granularity: whole_record
+        label_source: filename_activity
+    basis: The package-owned manifest pins author files and their SHA-256 digests; the decoder retains complete real CIR frames and source packet order. Time coordinates preserve source intervals including clock regressions, with raw timestamps, converted seconds and regression positions in signal metadata. Nonfinite or unparseable timestamps are rejected.
+    unverified:
+      physical_coordinates: Physical tap spacing and specific UWB hardware are unspecified.
+  - id: tutorial-fmcw
+    selectors:
+      modality: mmwave
+      sensor: fmcw
+      variant: tutorial
+      representation: point_cloud
+    expected:
+      signal_modality: mmwave
+      reader_id: octonet/fmcw_tutorial
+      axis_schema:
+      - node
+      - time
+      - point
+      - feature
+      fixed_dims:
+        node: 5
+        feature: 4
+      extra:
+        feature_names:
+        - x
+        - y
+        - z
+        - velocity
+        representation: fmcw_point_cloud
+        time_alignment: ordinal_per_node_not_synchronized
+        point_filter: finite_xyz_velocity
+    basis: ReleaseDataset.__getitem__ returns five-node filename groups, retaining source features and ordinal
+      per-node frame positions.
+    unverified:
+      physical_coordinates: No synchronized time grid or physical feature calibration is asserted.
+  - id: wifi-node
+    selectors:
+      modality: wifi
+      variant: full
+      representation: csi
+    expected:
+      signal_modality: wifi
+      reader_id: octonet/wifi_pickle
+      capture_device: AX200
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      fixed_dims:
+        tx: 1
+      coord_units:
+        time: s
+        subc: index
+    basis: The OctoNet Wi-Fi pickle decoder supplies axes and source timestamps; its read path explicitly leaves unknown
+      RF values unspecified.
+    unverified:
+      center_freq_hz: null
+      bandwidth_hz: 40000000.0
+      reason: Dataset acquisition context has not been certified for each sample pickle.
+  - id: octonet_fmcw
+    selectors:
+      modality: mmwave
+      sensor: fmcw
+      variant: full
+      representation: point_cloud
+      reader_id: octonet/fmcw
+    expected:
+      signal_modality: mmwave
+      reader_id: octonet/fmcw
+      capture_device: OctoNet FMCW point cloud
+      axis_schema:
+      - time
+      - point
+      - feature
+      coord_units:
+        time: frame
+        point: index
+        feature: index
+      fixed_dims:
+        feature: 4
+    basis: OctoNet schema declares Vayyar and FMCW source-column branches; each corresponding reader defines
+      these distinct storage axes.
+    unverified:
+      physical_coordinates: Source-index axes are retained; no physical range, angle or RF calibration is
+        asserted.
+  - id: octonet_vayyar
+    selectors:
+      modality: mmwave
+      sensor: vayyar
+      variant: full
+      representation: sfcw_complex
+      reader_id: octonet/vayyar
+    expected:
+      signal_modality: mmwave
+      reader_id: octonet/vayyar
+      capture_device: Vayyar mmWave
+      axis_schema:
+      - txrx
+      - adc
+      - time
+      coord_units:
+        txrx: index
+        adc: index
+        time: frame
+    basis: OctoNet schema declares Vayyar and FMCW source-column branches; each corresponding reader defines
+      these distinct storage axes.
+    unverified:
+      physical_coordinates: Source-index axes are retained; no physical range, angle or RF calibration is
+        asserted.
+  - id: uwb-node
+    selectors:
+      modality: uwb
+      variant: full
+      representation: cir
+    expected:
+      signal_modality: uwb
+      reader_id: octonet/uwb_pickle
+      axis_schema:
+      - time
+      - tap
+      coord_units:
+        time: s
+        tap: index
+    basis: The OctoNet UWB pickle decoder retains source timestamps and CIR tap indices.
+    unverified:
+      capture_device: Specific UWB hardware and physical tap spacing are unspecified by the source.

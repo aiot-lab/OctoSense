@@ -1,10 +1,16 @@
 schema_version: 1
 dataset_id: falldar
 fields:
+  metadata_normalization:
+    member_aliases:
+      user_name: subject_id
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
   summary: WiFi-based fall detection dataset.
   rf_profile:
     modality: wifi
-    center_freq_hz: 5320000000.0
+    center_freq_hz: null
     bandwidth_hz: 20000000.0
     nominal_sample_rate_hz: 1000.0
     reader: IWL5300Reader
@@ -14,10 +20,28 @@ fields:
   signal_profile:
     signal_modality: wifi
     device_type: Intel 5300
-    capture_device: Intel 5300
-    reader_id: IWL5300Reader-v1.0
+    capture_device: IWL5300
+    reader_id: wifi/iwl5300
   label_semantics:
     kind: fall_detection
-    labels:
-      nonfall: 0
-      fall: 1
+    labels: {label_file: fall-detection-label.yaml, format: name_to_id}
+  evaluation_profiles:
+  - id: raw-csi
+    selectors:
+      modality: wifi
+      variant:
+      - full
+      representation: raw_csi
+    expected:
+      signal_modality: wifi
+      capture_device: IWL5300
+      reader_id: wifi/iwl5300
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      coord_units:
+        time: s
+        subc: index
+    basis: Official FallDar DAT captures decoded with IWL5300Reader without preprocessing.

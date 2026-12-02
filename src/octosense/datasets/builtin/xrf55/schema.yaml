@@ -1,13 +1,148 @@
 schema_version: 1
 dataset_id: xrf55
 fields:
-  summary: XRF55 WiFi action analysis dataset.
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  summary: XRF55 radio action analysis dataset.
   rf_profile:
     modality: wifi
-    center_freq_hz: 5640000000.0
-    bandwidth_hz: 20000000.0
+    center_freq_hz: null
+    bandwidth_hz: null
+  rf_profiles:
+    wifi:
+      modality: wifi
+      center_freq_hz: null
+      bandwidth_hz: null
+    mmwave:
+      modality: mmwave
+      center_freq_hz: null
+      bandwidth_hz: null
   signal_profile:
     signal_modality: wifi
     device_type: XRF55 WiFi
     capture_device: XRF55 WiFi
-    reader_id: wifi/xrf55
+    reader_id: xrf55/wifi_preprocessed
+  signal_profiles:
+    wifi:
+      signal_modality: wifi
+      device_type: XRF55 WiFi
+      capture_device: XRF55 WiFi
+      reader_id: xrf55/wifi_preprocessed
+    mmwave:
+      signal_modality: mmwave
+      device_type: XRF55 scene mmwave array
+      capture_device: XRF55 scene mmwave array
+      reader_id: xrf55/mmwave_preprocessed
+  evaluation_profiles:
+  - id: wifi-preprocessed
+    selectors:
+      modality: wifi
+      variant: full
+      representation: preprocessed
+    expected:
+      signal_modality: wifi
+      reader_id: xrf55/wifi_preprocessed
+      capture_device: XRF55 scene wifi array
+      axis_schema:
+      - channel
+      - time
+      fixed_dims:
+        channel: 270
+        time: 1000
+      coord_units:
+        channel: index
+        time: index
+    basis: XRF55Dataset validates official prepared-array dimensions and retains index
+      coordinates.
+    unverified:
+      acquisition:
+        center_freq_hz: null
+        bandwidth_hz: null
+        reason: Dataset-wide acquisition description does not establish per-file provenance
+          for every prepared or receiver source. Values remain unverified.
+  - id: mmwave-preprocessed
+    selectors:
+      modality: mmwave
+      variant: full
+      representation: preprocessed
+    expected:
+      signal_modality: mmwave
+      reader_id: xrf55/mmwave_preprocessed
+      capture_device: XRF55 scene mmwave array
+      axis_schema:
+      - channel
+      - height
+      - width
+      fixed_dims:
+        channel: 17
+      coord_units:
+        channel: index
+        height: index
+        width: index
+    basis: XRF55Dataset validates official prepared-array dimensions and retains index
+      coordinates.
+    unverified:
+      acquisition:
+        center_freq_hz: null
+        reason: Prepared scene source has no verified physical RF calibration.
+  - id: wifi-raw-csi-dat
+    selectors:
+      modality: wifi
+      variant: full
+      representation: raw_csi
+      reader_id: wifi/iwl5300
+    expected:
+      signal_modality: wifi
+      capture_device: IWL5300
+      reader_id: wifi/iwl5300
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      fixed_dims:
+        subc: 30
+      coord_units:
+        time: s
+        subc: index
+    basis: XRF55Dataset uses IWL5300Reader for receiver DAT captures.
+    unverified:
+      acquisition:
+        center_freq_hz: null
+        bandwidth_hz: null
+        reason: Dataset-wide acquisition description does not establish per-file provenance
+          for every prepared or receiver source. Values remain unverified.
+  - id: wifi-raw-csi-mat
+    selectors:
+      modality: wifi
+      variant: full
+      representation: raw_csi
+      reader_id: xrf55/wifi_mat_capture
+    expected:
+      signal_modality: wifi
+      capture_device: XRF55 stored CSI structure
+      reader_id: xrf55/wifi_mat_capture
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      fixed_dims:
+        subc: 30
+      coord_units:
+        time: index
+        subc: index
+        tx: index
+        rx: index
+      extra:
+        source_format: mat_data_csi_struct
+        permutation_applied_by_adapter: false
+    basis: MATLAB packet cells supply complex CSI in stored receive-slot order.
+    unverified:
+      acquisition: MAT CSI amplitude calibration, physical port mapping and timestamp
+        units are unspecified.

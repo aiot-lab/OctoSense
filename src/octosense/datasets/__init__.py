@@ -1,18 +1,23 @@
 """Canonical public surface for ``octosense.datasets``.
 
-The package-level API is intentionally small: ``datasets.load(...)`` and
-``datasets.from_tensor(...)`` both materialize a metadata-first ``DatasetView``.
-Package-local modules such as ``api.py`` and ``registry.py`` remain internal
-implementation details rather than competing public owners. Builtin card/schema
-sidecars are parsed only via ``catalog.py``; the package no longer exposes a
-parallel descriptor helper plane.
+``datasets.load(...)`` and ``datasets.from_tensor(...)`` both materialize a
+metadata-first ``DatasetView``. Availability and split audits live under
+``octosense.datasets.audit``.
 """
 
-from octosense.datasets.api import from_tensor, load
+from octosense.datasets import audit
+from octosense.datasets.api import download, from_tensor, load, save
+from octosense.datasets.view_spec import load_spec
 from octosense.datasets.views.dataset_view import DatasetView
+from octosense.datasets.views.errors import SplitNotFoundError
 
 __all__ = [
     "DatasetView",
+    "SplitNotFoundError",
+    "audit",
+    "download",
     "from_tensor",
     "load",
+    "load_spec",
+    "save",
 ]

@@ -1,0 +1,23 @@
+device_name: BLE_Scanner
+reader_version: "1.0"
+validation:
+  file_extensions:
+    - .csv
+  required_fields:
+    - timestamp
+    - mac_address
+    - rssi
+    - channel
+signal_defaults:
+  num_channels: 40
+  channel_bandwidth_hz: 2000000.0
+  center_freq_hz: 2440000000.0
+channel_plan_mhz:
+  advertising:
+    37: 2402
+    38: 2426
+    39: 2480
+  data:
+    base_mhz: 2404
+    step_mhz: 2
+    channels: 37

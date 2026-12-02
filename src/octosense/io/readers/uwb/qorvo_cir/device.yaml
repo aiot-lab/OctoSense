@@ -1,0 +1,15 @@
+device_name: Qorvo_DW3000
+reader_version: "1.0"
+validation:
+  file_extensions:
+    - .csv
+  required_fields:
+    - timestamp
+    - tap_index
+    - real
+    - imag
+    - antenna_id
+signal_defaults:
+  center_freq_hz: 6489600000.0
+  bandwidth_hz: 499200000.0
+  pulse_rate_hz: 64000000.0

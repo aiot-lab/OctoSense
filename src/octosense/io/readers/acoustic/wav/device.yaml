@@ -1,0 +1,9 @@
+device_name: WAV
+reader_version: "1.0"
+validation:
+  file_extensions:
+    - .wav
+  supported_sample_width_bytes:
+    - 2
+    - 3
+    - 4

@@ -39,9 +39,11 @@ class ModelInputContract:
 
     @property
     def batched_axes(self) -> tuple[str, ...]:
+        """Return the declared sample axes preceded by the batch axis."""
         return ("batch", *self.axes)
 
     def to_dict(self) -> dict[str, object]:
+        """Return a recursive dataclass mapping while retaining tuple-valued axes."""
         payload = asdict(self)
         payload["axes"] = self.axes
         return payload
@@ -68,6 +70,7 @@ class ModelOutputContract:
             raise ValueError("required_keys is only valid for structured_dict outputs")
 
     def to_dict(self) -> dict[str, object]:
+        """Return output kind, required keys, and notes as a dataclass mapping."""
         return asdict(self)
 
 

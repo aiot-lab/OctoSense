@@ -1,32 +1,94 @@
 schema_version: 1
 dataset_id: hupr
 fields:
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      sample_index_in_file: frame_index
+      file_index: capture_id
+      scene_id: capture_id
+      file_path: source_path
+      source_file: horizontal_path
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
   summary: Millimeter-wave human pose estimation benchmark dataset.
   rf_profile:
     modality: mmwave
-    center_freq_hz: 77000000000.0
-    bandwidth_hz: 4000000000.0
-    reader: mmwave/hupr_radar_map
-    capture_device: AWR1843
+    center_freq_hz:
+    bandwidth_hz:
+    device_provenance: Official HuPR device declaration; exact RF center and sweep bandwidth are not established by the capture profile.
+  rf_profile_value_contract:
+    nullable_fields: [center_freq_hz, bandwidth_hz]
+    reader: hupr/raw_adc
+    capture_device: IWR1843Boost
   variant_policy:
     selection_contract: explicit_binding
   signal_profile:
     signal_modality: mmwave
-    device_type: mmWave
-    capture_device: AWR1843
-    reader_id: mmwave/hupr_radar_map
+    device_type: IWR1843Boost
+    capture_device: IWR1843Boost
+    reader_id: hupr/raw_adc
     axis_schema:
-      - range
-      - azimuth
-      - elevation
-      - sensor
+      - view
+      - rx
+      - chirp
+      - adc
+    fixed_dims:
+      view: 2
+      rx: 4
+      chirp: 192
+      adc: 256
     coord_units:
-      range: bin
-      azimuth: bin
-      elevation: bin
-      sensor: index
+      view: ''
   label_semantics:
     kind: pose_estimation
     target_schema:
       joints: [14, 2]
       bbox: [4]
+  evaluation_profiles:
+  - id: raw_adc
+    selectors:
+      modality: mmwave
+      variant: full
+      representation: raw_adc
+      reader_id: hupr/raw_adc
+    expected:
+      signal_modality: mmwave
+      capture_device: IWR1843Boost
+      reader_id: hupr/raw_adc
+      axis_schema: [view, rx, chirp, adc]
+      fixed_dims: {view: 2, rx: 4, chirp: 192, adc: 256}
+      coord_units: {view: ''}
+    basis: >-
+      HuPR ingest.py stacks hori/vert ADC frames decoded with four receive channels,
+      192 chirps and 256 ADC samples. The only explicit coordinate is the view name.
+      Pose targets are image-space joints and a bounding box converted to xywh.
+    unverified:
+      physical_coordinates: Receive-channel positions, chirp timing and ADC time/range calibration are not attached by this reader.
+      center_freq_hz: Exact RF acquisition value is not established by the source capture profile.
+      bandwidth_hz: Exact RF acquisition value is not established by the source capture profile.
+      nominal_sample_rate_hz: No sampling-rate value is attached by this reader.
+  - id: radar_map
+    selectors:
+      modality: mmwave
+      variant: full
+      representation: radar_map
+      reader_id: hupr/radar_map
+    expected:
+      signal_modality: mmwave
+      capture_device: IWR1843Boost
+      reader_id: hupr/radar_map
+      axis_schema: [range, azimuth, elevation, view]
+      fixed_dims: {range: 64, azimuth: 64, elevation: 8, view: 2}
+      coord_units: {range: range_bin, azimuth: azimuth_bin, elevation: elevation_bin, view: ''}
+    basis: >-
+      HuPR ingest.py loads precomputed dual-view complex64 radar maps
+      (64 range bins, 64 azimuth bins, 8 elevation bins, and 2 views hori/vert)
+      paired with official HRNet image-space pose annotations.
+    unverified:
+      physical_coordinates: Range, azimuth, and elevation coordinates are discrete bin indices without metric calibration attached by this reader.
+      center_freq_hz: Exact RF acquisition value is not established by the source capture profile.
+      bandwidth_hz: Exact RF acquisition value is not established by the source capture profile.
+      nominal_sample_rate_hz: No sampling-rate value is attached by this reader.

@@ -1,0 +1,15 @@
+name: cross_scene
+default: false
+description: Cross-scene MM-Fi train/val split training on environments E01-E03 and validating on E04.
+strategy: rules
+assign:
+- split: train
+  where:
+    environment_id:
+    - E01
+    - E02
+    - E03
+- split: val
+  where:
+    environment_id:
+    - E04

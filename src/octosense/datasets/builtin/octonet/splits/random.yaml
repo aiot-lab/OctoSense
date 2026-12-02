@@ -1,0 +1,10 @@
+name: random
+default: false
+description: Deterministic 70/10/20 random split (seed 41).
+strategy: ratio
+method: random
+fractions:
+  train: 0.7
+  val: 0.1
+  test: 0.2
+seed: 41

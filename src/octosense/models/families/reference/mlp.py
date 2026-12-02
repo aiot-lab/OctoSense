@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from octosense.models._tensor import apply_tensor_layer
 from octosense.models.boundary import BoundaryBackedModel
 
 
@@ -23,14 +24,23 @@ class MLPClassifier(BoundaryBackedModel):
         dropout: float = 0.2,
         adaptive_shape: tuple[int, ...] | None = None,
     ) -> None:
+        """Configure optional adaptive pooling and a possibly deferred multilayer classifier.
+
+        Args:
+            input_dim (int | None): Flattened input feature count; omission allows deferred
+                initialization.
+            num_classes (int): Number of output classification logits.
+            hidden_dims (tuple[int, ...]): Widths of the hidden fully connected layers.
+            dropout (float): Dropout probability used in the declared layers.
+            adaptive_shape (tuple[int, ...] | None): Optional target feature-axis shape for adaptive
+                pooling before flattening.
+        """
         inferred_input_dim = None if input_dim is None else int(input_dim)
         num_classes = int(num_classes)
         hidden_dims = tuple(int(dim) for dim in hidden_dims)
         dropout = float(dropout)
         adaptive_shape = (
-            None
-            if adaptive_shape is None
-            else tuple(int(dim) for dim in adaptive_shape)
+            None if adaptive_shape is None else tuple(int(dim) for dim in adaptive_shape)
         )
         if inferred_input_dim is None and adaptive_shape is not None:
             flattened_dim = 1
@@ -88,11 +98,13 @@ class MLPClassifier(BoundaryBackedModel):
                 "adaptive_shape must match the number of non-batch feature dimensions, "
                 f"got adaptive_shape={self.adaptive_shape} for shape={tuple(x.shape)}"
             )
+        if tuple(int(dim) for dim in x.shape[1:]) == self.adaptive_shape:
+            return x
         if feature_dims == 1:
             return F.adaptive_avg_pool1d(x.unsqueeze(1), self.adaptive_shape[0]).squeeze(1)
-        if feature_dims == 2:
+        if len(self.adaptive_shape) == 2:
             return F.adaptive_avg_pool2d(x.unsqueeze(1), self.adaptive_shape).squeeze(1)
-        if feature_dims == 3:
+        if len(self.adaptive_shape) == 3:
             return F.adaptive_avg_pool3d(x.unsqueeze(1), self.adaptive_shape).squeeze(1)
         raise ValueError(
             "MLPClassifier adaptive pooling currently supports up to 3 feature dimensions, "
@@ -100,6 +112,24 @@ class MLPClassifier(BoundaryBackedModel):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Pool and flatten each sample before applying the multilayer classifier.
+
+        If the network is deferred, this call constructs its parameters from the
+        flattened width. Initialize it before creating an optimizer when possible.
+
+        Args:
+            x (Tensor): Real batched features with shape ``(batch, *feature_shape)``.
+                Optional adaptive pooling acts on feature dimensions before flattening;
+                no named-axis metadata is consumed.
+
+        Returns:
+            Tensor: Unnormalized logits shaped ``(batch, num_classes)``.
+
+        Raises:
+            ValueError: Input rank is below two, the pooling rank differs, or a requested
+                adaptive pooling operation has more than three feature dimensions.
+            RuntimeError: The flattened width is incompatible with the initialized linear layer.
+        """
         if x.ndim < 2:
             raise ValueError(
                 "MLPClassifier expects a batched tensor with at least one feature dimension, "
@@ -108,9 +138,18 @@ class MLPClassifier(BoundaryBackedModel):
         pooled = self._pool_features(x)
         flattened = pooled.reshape(int(pooled.shape[0]), -1)
         network = self._ensure_network(int(flattened.shape[1]))
-        return network(flattened)
+        return apply_tensor_layer(network, flattened)
 
     def initialize_for_sample(self, sample_tensor: torch.Tensor) -> MLPClassifier:
+        """Materialize a deferred MLP using the pooled width of one unbatched sample.
+
+        Args:
+            sample_tensor (torch.Tensor): One unbatched tensor already arranged in the declared
+                model-entry layout.
+
+        Returns:
+            MLPClassifier: This module, with parameters allocated if they were unresolved.
+        """
         if sample_tensor.ndim < 1:
             raise ValueError(
                 "MLPClassifier.initialize_for_sample expects an unbatched sample tensor with "

@@ -1,0 +1,9 @@
+reader_id: uwb/qorvo_cir
+modality: uwb
+device_family: qorvo_cir
+reader_class: QorvoCIRReader
+hardware_vendor: Qorvo
+hardware_family: DW1000/DW3000 CIR
+source_type: csv
+notes:
+  - Reads per-tap complex CIR snapshots exported as CSV rows.

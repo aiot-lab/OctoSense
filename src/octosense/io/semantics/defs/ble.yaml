@@ -1,0 +1,45 @@
+axes:
+  octo.ble.axis.channel:
+    code: CHANNEL
+    preferred_name: channel
+    category: rf_channel
+    status: stable
+    description: BLE logical advertising/data channel axis.
+fields:
+  octo.ble.field.rssi:
+    code: RSSI
+    preferred_name: rssi
+    category: signal_strength
+    unit: dBm
+    status: stable
+    description: Received signal strength indicator for one BLE observation.
+  octo.ble.field.mac_address:
+    code: MAC_ADDR
+    preferred_name: mac_address
+    category: address
+    status: stable
+    description: BLE device MAC address associated with one observation stream.
+  octo.ble.field.channel:
+    code: CHANNEL_FIELD
+    preferred_name: ble_channel_index
+    category: rf_channel
+    status: stable
+    description: Raw BLE logical channel index attached to one CSV observation row.
+tensors:
+  octo.ble.tensor.rssi_matrix:
+    code: RSSI_MATRIX
+    preferred_name: rssi_matrix
+    dtype: float32
+    status: stable
+    axis_semantics:
+      - octo.common.axis.time
+      - octo.ble.axis.channel
+    description: Canonical BLE RSSI tensor indexed by time and logical channel.
+provenance: {}
+representation:
+  octo.ble.representation.rssi_matrix_layout:
+    code: RSSI_MATRIX_LAYOUT
+    preferred_name: rssi_matrix_layout
+    category: tensor_layout
+    status: stable
+    description: Canonical BLE RSSI matrix layout ordered as time and logical channel axes.

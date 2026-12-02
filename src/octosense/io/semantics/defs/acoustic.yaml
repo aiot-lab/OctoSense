@@ -1,0 +1,40 @@
+axes: {}
+fields:
+  octo.acoustic.field.n_channels:
+    code: N_CHANNELS
+    preferred_name: n_channels
+    category: shape_metadata
+    status: stable
+    description: Number of microphone channels decoded from the waveform header.
+  octo.acoustic.field.sample_width:
+    code: SAMPLE_WIDTH
+    preferred_name: sample_width
+    category: format_metadata
+    unit: byte
+    status: stable
+    description: PCM sample width in bytes reported by the waveform container.
+  octo.acoustic.field.n_frames:
+    code: N_FRAMES
+    preferred_name: n_frames
+    category: shape_metadata
+    status: stable
+    description: Number of audio frames represented by the decoded waveform payload.
+tensors:
+  octo.acoustic.tensor.waveform:
+    code: WAVEFORM
+    preferred_name: waveform
+    dtype: float32
+    status: stable
+    axis_semantics:
+      - octo.common.axis.time
+      - octo.common.axis.sample
+      - octo.common.axis.mic
+    description: Canonical acoustic waveform tensor with chunk, sample, and microphone axes.
+provenance: {}
+representation:
+  octo.acoustic.representation.waveform_layout:
+    code: WAVEFORM_LAYOUT
+    preferred_name: waveform_layout
+    category: tensor_layout
+    status: stable
+    description: Canonical acoustic waveform layout ordered as time, sample, and microphone axes.

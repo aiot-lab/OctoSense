@@ -3,14 +3,12 @@
 import time
 from typing import Literal
 
-import torch
-import torch.nn.functional as F
-
+from octosense.core import TransformRecord
 from octosense.core.contracts import AxisContract
-from octosense.io.semantics.metadata import TransformRecord
 from octosense.io.tensor import RadioTensor
 from octosense.transforms.core.base import BaseTransform
 from octosense.transforms.core.registry import registered_operator
+from octosense.transforms.ops.normalize import _l2_normalize, _zscore_normalize
 
 
 @registered_operator(required_axes=[], description="Per-axis L2/max normalization.")
@@ -28,6 +26,17 @@ class AxisNormalize(BaseTransform):
         method: Literal["l2", "zscore"] = "l2",
         epsilon: float = 1e-8,
     ) -> None:
+        """Configure normalization over one named axis.
+
+        Args:
+            axis_name (str): Axis name or semantic ID to reduce independently at every
+                position in the remaining dimensions.
+            method (str, optional): ``"l2"`` divides by ``max(norm, epsilon)``;
+                ``"zscore"`` subtracts the mean and divides by clamped standard
+                deviation with correction one (population variance for singleton
+                axes). Default: ``"l2"``.
+            epsilon (float, optional): Denominator lower bound. Default: ``1e-8``.
+        """
         super().__init__()
         self.axis_name = axis_name
         self.method = method
@@ -35,23 +44,35 @@ class AxisNormalize(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require the configured normalization axis."""
         return AxisContract(
             required_axes=[self.axis_name],
         )
 
     @property
     def output_contract(self) -> AxisContract:
+        """Preserve the input axis names and order."""
         return AxisContract()
 
     def forward(self, x: RadioTensor) -> RadioTensor:
+        """Normalize values along the configured axis without changing their shape.
+
+        Args:
+            x (RadioTensor): Input with the configured axis.
+
+        Returns:
+            RadioTensor: Normalized data with the original schema and copied metadata.
+
+        Raises:
+            ValueError: If the axis or normalization method is invalid.
+        """
         axis_idx = x.get_axis_index(self.axis_name)
         data = x.as_tensor()
 
         if self.method == "l2":
-            normalized = F.normalize(data, p=2.0, dim=axis_idx, eps=self.epsilon)
+            normalized = _l2_normalize(data, dim=axis_idx, epsilon=self.epsilon)
         elif self.method == "zscore":
-            std, mean = torch.std_mean(data, dim=axis_idx, keepdim=True)
-            normalized = (data - mean) / std.clamp_min(self.epsilon)
+            normalized = _zscore_normalize(data, dim=axis_idx, epsilon=self.epsilon)
         else:
             raise ValueError(f"Unknown normalization method: {self.method}")
 

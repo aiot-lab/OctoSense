@@ -2,43 +2,40 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from numbers import Real
 from typing import Any
 
 import torch
 
-
-def _as_tensor(value: Any) -> torch.Tensor | None:
-    if torch.is_tensor(value):
-        return value
-    if isinstance(value, (int, float, bool)):
-        return torch.as_tensor(value)
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        try:
-            return torch.as_tensor(value)
-        except (TypeError, ValueError):
-            return None
-    return None
+from ._inputs import as_tensor
 
 
-def _as_label_tensor(value: Any) -> torch.Tensor | None:
-    tensor = _as_tensor(value)
-    if tensor is None:
-        return None
+def _as_label_tensor(value: Any, name: str) -> torch.Tensor:
+    if isinstance(value, (list, tuple)) and value and all(isinstance(v, Real) for v in value):
+        # Mixed Python integer/float sequences must not coerce large IDs to float64.
+        if any(not -(2**63) <= v < 2**63 for v in value):
+            raise ValueError(f"Benchmark {name} contains a class index outside the int64 range")
+        if any(not math.isfinite(v) or v != int(v) for v in value):
+            raise ValueError(f"Benchmark {name} contains a fractional class index")
+        value = [int(v) for v in value]
+    tensor = as_tensor(value, name=name)
     if tensor.ndim > 1:
+        if tensor.dtype == torch.bool:
+            tensor = tensor.long()
         tensor = tensor.argmax(dim=-1)
+    elif tensor.is_floating_point():
+        if (tensor != tensor.trunc()).any().item():
+            raise ValueError(f"Benchmark {name} contains a fractional class index")
+        if ((tensor < -(2**63)) | (tensor >= 2**63)).any().item():
+            raise ValueError(f"Benchmark {name} contains a class index outside the int64 range")
+    elif tensor.dtype == torch.uint64 and (tensor.to(torch.int64) < 0).any().item():
+        raise ValueError(f"Benchmark {name} contains a class index outside the int64 range")
     return tensor.reshape(-1).to(dtype=torch.long)
 
 
-def _macro_f1_score(pred: Any, target: Any) -> float:
-    pred_tensor = _as_label_tensor(pred)
-    target_tensor = _as_label_tensor(target)
-    if pred_tensor is None or target_tensor is None or pred_tensor.numel() == 0:
-        return 0.0
-    target_tensor = target_tensor.reshape_as(pred_tensor)
+def _macro_f1_score(pred_tensor: torch.Tensor, target_tensor: torch.Tensor) -> float:
     labels = torch.unique(torch.cat((pred_tensor, target_tensor)))
-    if labels.numel() == 0:
-        return 0.0
 
     f1_values: list[torch.Tensor] = []
     for label in labels:
@@ -47,26 +44,38 @@ def _macro_f1_score(pred: Any, target: Any) -> float:
         true_positive = (pred_mask & target_mask).sum().float()
         predicted_positive = pred_mask.sum().float()
         actual_positive = target_mask.sum().float()
-        if predicted_positive.item() == 0.0 and actual_positive.item() == 0.0:
-            continue
         precision = true_positive / predicted_positive.clamp_min(1.0)
         recall = true_positive / actual_positive.clamp_min(1.0)
         f1 = 2.0 * precision * recall / (precision + recall).clamp_min(1e-12)
         f1_values.append(f1)
-    if not f1_values:
-        return 0.0
     return float(torch.stack(f1_values).mean().item())
 
 
 def classification_metrics(pred: Any, target: Any) -> dict[str, float]:
-    pred_tensor = _as_label_tensor(pred)
-    target_tensor = _as_label_tensor(target)
-    if pred_tensor is None or target_tensor is None:
-        return {"accuracy": 0.0, "macro_f1": 0.0, "correct": 0.0, "count": 0.0}
+    """Compute accuracy and macro F1 over the observed label union.
+
+    Args:
+        pred (Any): Tensor, numeric scalar, or convertible sequence. Rank above one
+            is interpreted as class scores and reduced with last-axis argmax;
+            scalar or rank-one class indices must be exactly representable as integers.
+        target (Any): Labels or last-axis class encodings processed by the same rule.
+            Its resulting label count must match predictions.
+
+    Returns:
+        dict[str, float]: Dimensionless ``accuracy`` and ``macro_f1`` plus floating
+            ``correct`` and ``count`` label counts. Macro F1 equally weights labels
+            observed in either predictions or targets. Inputs must contain finite, real
+            observations; no predefined absent classes are included.
+
+    Raises:
+        RuntimeError: If resulting label counts or devices are incompatible.
+    """
+    pred_tensor = _as_label_tensor(pred, "predictions")
+    target_tensor = _as_label_tensor(target, "targets")
     target_tensor = target_tensor.reshape_as(pred_tensor)
     correct = float((pred_tensor == target_tensor).sum().item())
     count = float(pred_tensor.numel())
-    accuracy = float(correct / count) if count else 0.0
+    accuracy = correct / count
     return {
         "accuracy": accuracy,
         "macro_f1": _macro_f1_score(pred_tensor, target_tensor),

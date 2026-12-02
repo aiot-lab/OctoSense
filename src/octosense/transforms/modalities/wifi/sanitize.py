@@ -1,14 +1,21 @@
 """WiFi sanitation operators."""
 
+from __future__ import annotations
+
 import time
+from dataclasses import replace
+from operator import index as integer_index
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
 
+from octosense.core import TransformRecord
 from octosense.core.contracts import AxisContract
 from octosense.core.errors import DimensionError
-from octosense.io.semantics.metadata import TransformRecord
-from octosense.io.semantics.schema import AxisSchema
+from octosense.io.semantics.metadata import SignalMetadata
+from octosense.io.semantics.sampling import resolve_sampling, validate_sample_rate
+from octosense.io.semantics.schema import AxisMetadata, AxisSchema
 from octosense.io.tensor import RadioTensor, is_tracking_meta
 from octosense.transforms.backends.cuda.tensor import (
     butterworth_iir,
@@ -19,21 +26,63 @@ from octosense.transforms.core.base import BaseTransform
 from octosense.transforms.core.registry import registered_operator
 
 
+def _rename_radiotensor_axes(
+    rt: RadioTensor,
+    mapping: dict[str, str],
+    *,
+    record_name: str | None = None,
+    record_params: dict[str, Any] | None = None,
+) -> RadioTensor:
+    new_axes = tuple(mapping.get(axis_name, axis_name) for axis_name in rt.axis_schema.axes)
+    axis_metadata: dict[str, AxisMetadata] = {}
+    for axis_name in rt.axis_schema.axes:
+        metadata = rt.axis_schema.get_metadata(axis_name)
+        if metadata is None:
+            continue
+        renamed = mapping.get(axis_name, axis_name)
+        axis_metadata[renamed] = replace(metadata, name=renamed)
+
+    new_metadata = rt.metadata.copy()
+    new_metadata.rename_coord_dims(mapping)
+
+    if record_name is not None and is_tracking_meta():
+        new_metadata.transforms.append(
+            TransformRecord(
+                name=record_name,
+                params=record_params or dict(mapping),
+                consumed_axes=list(mapping.keys()),
+                produced_axes=list(mapping.values()),
+                timestamp=time.time(),
+            )
+        )
+
+    return RadioTensor(
+        rt.as_tensor(), AxisSchema(new_axes, axis_metadata=axis_metadata), new_metadata
+    )
+
+
 def _resolve_repair_indices(
     *,
-    metadata,
+    metadata: SignalMetadata,
     subc_count: int,
     explicit_indices: tuple[int, ...] | None,
     metadata_key: str | None,
 ) -> tuple[int, ...]:
     """Resolve pilot/null repair positions from explicit spec-owned inputs only."""
-    if explicit_indices is not None:
-        raw_indices: tuple[int, ...] = explicit_indices
-    elif metadata_key:
-        raw_indices = tuple(int(index) for index in metadata.extra.get(metadata_key, ()))
-    else:
-        raw_indices = ()
-    return tuple(index for index in raw_indices if 0 <= index < subc_count)
+    raw_indices = explicit_indices
+    if raw_indices is None:
+        raw_indices = metadata.extra.get(metadata_key, ()) if metadata_key is not None else ()
+    try:
+        indices = tuple(integer_index(position) for position in raw_indices)
+    except TypeError as exc:
+        raise ValueError("PilotSubcarrierInterpolate requires integer repair indices") from exc
+    if any(not 0 <= position < subc_count for position in indices):
+        raise ValueError(
+            f"PilotSubcarrierInterpolate repair indices {indices!r} must be in [0, {subc_count})"
+        )
+    if len(set(indices)) != len(indices):
+        raise ValueError("PilotSubcarrierInterpolate repair indices must be unique")
+    return indices
 
 
 def _linear_interp_rows(
@@ -41,18 +90,15 @@ def _linear_interp_rows(
     source_y: torch.Tensor,
     target_x: torch.Tensor,
 ) -> torch.Tensor:
-    if int(target_x.numel()) == 0:
-        return source_y.new_empty((*source_y.shape[:-1], 0))
-    if int(source_x.numel()) == 1:
-        return source_y[..., :1].expand(*source_y.shape[:-1], int(target_x.numel()))
-
     right = torch.searchsorted(source_x, target_x, right=True).clamp(1, int(source_x.numel()) - 1)
     left = right - 1
     x0 = source_x[left]
     x1 = source_x[right]
     y0 = source_y[..., left]
     y1 = source_y[..., right]
-    weight = ((target_x - x0) / (x1 - x0).clamp_min(torch.finfo(source_x.dtype).eps)).to(source_y.dtype)
+    weight = ((target_x - x0) / (x1 - x0).clamp_min(torch.finfo(source_x.dtype).eps)).to(
+        source_y.dtype
+    )
     return torch.lerp(y0, y1, weight.unsqueeze(0))
 
 
@@ -61,11 +107,6 @@ def _cubic_interp_rows(
     source_y: torch.Tensor,
     target_x: torch.Tensor,
 ) -> torch.Tensor:
-    if int(target_x.numel()) == 0:
-        return source_y.new_empty((*source_y.shape[:-1], 0))
-    if int(source_x.numel()) < 4:
-        return _linear_interp_rows(source_x, source_y, target_x)
-
     center = torch.searchsorted(source_x, target_x).clamp(1, int(source_x.numel()) - 2)
     start = (center - 2).clamp(0, int(source_x.numel()) - 4)
     idx = start.unsqueeze(-1) + torch.arange(4, device=source_x.device)
@@ -117,7 +158,7 @@ def _unwrap_phase_rows(phase: torch.Tensor) -> torch.Tensor:
 
 def _temporal_filter_coefficients(
     *,
-    sample_rate: int,
+    sample_rate: float,
     lowpass_cutoff_hz: float,
     highpass_cutoff_hz: float,
     lowpass_order: int,
@@ -152,55 +193,6 @@ def _temporal_filter_coefficients(
     return low_num, low_den, high_num, high_den
 
 
-def wifi_preprocess_batch(
-    batch: torch.Tensor,
-    *,
-    time_axis: int,
-    subc_axis: int,
-    rx_axis: int,
-    sample_rate: int,
-    lowpass_cutoff_hz: float,
-    highpass_cutoff_hz: float,
-    lowpass_order: int,
-    highpass_order: int,
-) -> torch.Tensor:
-    """Apply the canonical WiFi sanitize chain to a batched complex tensor."""
-    if batch.ndim < 3:
-        raise ValueError(f"wifi_preprocess_batch expects at least 3 dims, got shape {tuple(batch.shape)}")
-    if not batch.is_complex():
-        raise ValueError("wifi_preprocess_batch expects complex CSI input")
-
-    normalized = F.normalize(batch, p=1.0, dim=int(subc_axis), eps=torch.finfo(batch.real.dtype).eps)
-    rx_major = normalized.movedim(int(rx_axis), -1).contiguous()
-    num_rx = int(rx_major.shape[-1])
-    if num_rx == 1:
-        cleaned = rx_major
-    elif num_rx == 2:
-        cleaned = (rx_major[..., 0] * rx_major[..., 1].conj()).unsqueeze(-1)
-    else:
-        cleaned = rx_major * torch.roll(rx_major.conj(), shifts=-1, dims=-1)
-    cleaned = cleaned.movedim(-1, int(rx_axis)).contiguous()
-
-    low_num, low_den, high_num, high_den = _temporal_filter_coefficients(
-        sample_rate=sample_rate,
-        lowpass_cutoff_hz=lowpass_cutoff_hz,
-        highpass_cutoff_hz=highpass_cutoff_hz,
-        lowpass_order=lowpass_order,
-        highpass_order=highpass_order,
-        dtype=torch.float64,
-        device=batch.device,
-    )
-    high_zi = lfilter_initial_state(high_num, high_den)
-    low_zi = lfilter_initial_state(low_num, low_den)
-
-    restored = filter_along_axis_batched(
-        cleaned,
-        axis=int(time_axis),
-        stages=((low_num, low_den, low_zi), (high_num, high_den, high_zi)),
-    )
-    return restored.contiguous()
-
-
 @registered_operator(required_axes=[])
 class SubcarrierL1Normalize(BaseTransform):
     """Normalize complex CSI over the subcarrier axis."""
@@ -209,21 +201,35 @@ class SubcarrierL1Normalize(BaseTransform):
         self,
         *,
         subc_axis: str = "subc",
-        skip_reader_ids: tuple[str, ...] = (),
     ) -> None:
+        """Select the subcarrier axis for L1 normalization.
+
+        Args:
+            subc_axis (str, optional): Normalization dimension. Default: ``"subc"``.
+        """
         super().__init__()
         self.subc_axis = subc_axis
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex CSI and the selected subcarrier axis."""
         return AxisContract(required_axes=[self.subc_axis], dtype_constraint="complex")
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain complex CSI and the selected subcarrier axis."""
         return AxisContract(required_axes=[self.subc_axis], dtype_constraint="complex")
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Divide CSI by its subcarrier L1 norm with dtype-epsilon clamping.
+
+        Args:
+            x (RadioTensor): Complex CSI signal.
+
+        Returns:
+            RadioTensor: Contiguous, same-shaped normalized values with copied metadata.
+                The denominator lower bound is the real dtype's machine epsilon.
+        """
         metadata = x.metadata.copy()
         subc_dim = x.get_axis_index(self.subc_axis)
         data = x.as_tensor()
@@ -240,42 +246,143 @@ class SubcarrierL1Normalize(BaseTransform):
 
 @registered_operator(required_axes=[])
 class AdjacentRxConjugate(BaseTransform):
-    """Multiply each RX stream with its adjacent conjugate counterpart."""
+    """Multiply each RX stream with its adjacent or reference conjugate counterpart."""
 
     def __init__(
         self,
         *,
         rx_axis: str = "rx",
-        skip_reader_ids: tuple[str, ...] = (),
+        mode: Literal["adjacent", "reference"] = "adjacent",
+        ref_rx: int = 0,
+        axis_name: str | None = None,
+        new_axis: str | None = None,
     ) -> None:
+        """Select the receiver axis and conjugate pairing mode.
+
+        Args:
+            rx_axis (str, optional): Receiver axis. Default: ``"rx"``.
+            mode (str, optional): ``"adjacent"`` multiplies neighboring receivers;
+                ``"reference"`` broadcasts ``conj(rx[ref_rx])`` across all receivers.
+                Default: ``"adjacent"``.
+            ref_rx (int, optional): Reference receiver index when ``mode="reference"``.
+                Default: ``0``.
+            axis_name (str, optional): Feature axis to relabel when ``mode="reference"``
+                and ``new_axis`` is set (defaults to ``"subc"`` when ``new_axis`` is given).
+            new_axis (str, optional): Optional derived feature axis name when
+                ``mode="reference"``.
+        """
         super().__init__()
+        if mode not in {"adjacent", "reference"}:
+            raise ValueError(
+                f"AdjacentRxConjugate mode must be 'adjacent' or 'reference', got {mode!r}"
+            )
         self.rx_axis = rx_axis
+        self.mode: Literal["adjacent", "reference"] = mode
+        self.ref_rx = int(ref_rx)
+        self.axis_name = (
+            axis_name if axis_name is not None else ("subc" if new_axis is not None else None)
+        )
+        self.new_axis = new_axis
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex CSI with the selected receiver axis."""
+        if self.mode == "reference":
+            required = [self.axis_name] if self.axis_name is not None else []
+            return AxisContract(required_axes=[*required, self.rx_axis], dtype_constraint="complex")
         return AxisContract(required_axes=[self.rx_axis], dtype_constraint="complex")
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain complex output (or declare optional derived feature-axis relabeling)."""
+        if self.mode == "reference" and self.axis_name is not None and self.new_axis is not None:
+            return AxisContract(required_axes=[self.axis_name], output_axes=[self.new_axis])
         return AxisContract(dtype_constraint="complex")
 
+    def _forward_reference(self, x: RadioTensor, rx_dim: int) -> RadioTensor:
+        if not 0 <= self.ref_rx < x.shape[rx_dim]:
+            raise ValueError(
+                f"ref_rx={self.ref_rx} is out of range for axis '{self.rx_axis}' "
+                f"with size {x.shape[rx_dim]}"
+            )
+
+        data = x.as_tensor()
+        ref = data.select(rx_dim, self.ref_rx).unsqueeze(rx_dim)
+        conjugated = (data * ref.conj()).contiguous()
+
+        out_rt = RadioTensor(conjugated, x.axis_schema, x.metadata.copy())
+        if self.axis_name is not None and self.new_axis is not None:
+            out_rt = _rename_radiotensor_axes(out_rt, {self.axis_name: self.new_axis})
+        if is_tracking_meta():
+            out_rt.metadata.transforms.append(
+                TransformRecord(
+                    name="AdjacentRxConjugate",
+                    params={
+                        "mode": "reference",
+                        "rx_axis": self.rx_axis,
+                        "ref_rx": self.ref_rx,
+                        "axis_name": self.axis_name,
+                        "new_axis": self.new_axis,
+                    },
+                    consumed_axes=[
+                        ax for ax in (self.axis_name, x.axis_schema.axes[rx_dim]) if ax is not None
+                    ],
+                    produced_axes=[
+                        ax
+                        for ax in (self.new_axis or self.axis_name, x.axis_schema.axes[rx_dim])
+                        if ax is not None
+                    ],
+                    derivation="Multiply each RX channel with the conjugate of one reference RX.",
+                    timestamp=time.time(),
+                )
+            )
+        return out_rt
+
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
-        metadata = x.metadata.copy()
-        rx_dim = x.get_axis_index(self.rx_axis)
+        """Form adjacent or reference receiver conjugate products."""
+        rx_axis = x.axis_schema.resolve_axis_name(self.rx_axis)
+        rx_dim = x.axis_schema.index(rx_axis)
+        num_rx = x.shape[rx_dim]
+        if num_rx < 2:
+            raise ValueError(
+                f"AdjacentRxConjugate requires at least 2 receivers on axis {rx_axis!r}, "
+                f"got {num_rx}"
+            )
+        if self.mode == "reference":
+            return self._forward_reference(x, rx_dim)
+
         data = x.as_tensor().movedim(rx_dim, -1)
-        num_rx = int(data.shape[-1])
-        if num_rx == 1:
-            cleaned = data
-        elif num_rx == 2:
+        if num_rx == 2:
             cleaned = (data[..., 0] * data[..., 1].conj()).unsqueeze(-1)
         else:
             cleaned = data * torch.roll(data.conj(), shifts=-1, dims=-1)
+
+        metadata = x.metadata.copy()
+        rx_coord = x.metadata.get_coord(rx_axis) or x.metadata.get_coord(self.rx_axis)
+        if (
+            rx_coord is not None
+            and rx_coord.values is not None
+            and rx_coord.values.ndim == 1
+            and len(rx_coord.values) == num_rx
+        ):
+            rx_labels: list[object] = list(rx_coord.values.tolist())
+        else:
+            rx_labels = list(range(num_rx))
+        if num_rx == 2:
+            rx_pairs = [(rx_labels[0], rx_labels[1])]
+        else:
+            rx_pairs = [(rx_labels[k], rx_labels[(k + 1) % num_rx]) for k in range(num_rx)]
+        metadata.drop_coords_for_axes(
+            {self.rx_axis, rx_axis},
+            "AdjacentRxConjugate combines adjacent receivers into differential pairs",
+        )
+        metadata.extra["rx_conjugate_pairs"] = rx_pairs
         cleaned = cleaned.movedim(-1, rx_dim).contiguous()
+        record_params = {"rx_axis": self.rx_axis, "mode": "adjacent", "rx_pairs": rx_pairs}
         metadata.transforms.append(
             TransformRecord(
                 name="AdjacentRxConjugate",
-                params={"rx_axis": self.rx_axis},
+                params=record_params,
                 timestamp=time.time(),
             )
         )
@@ -290,16 +397,28 @@ class TemporalFilter(BaseTransform):
         self,
         *,
         time_axis: str = "time",
-        sample_rate: int,
+        sample_rate: float | None = None,
         lowpass_cutoff_hz: float,
         highpass_cutoff_hz: float,
         lowpass_order: int,
         highpass_order: int,
-        skip_reader_ids: tuple[str, ...] = (),
     ) -> None:
+        """Configure a low-pass then high-pass Butterworth cascade.
+
+        Args:
+            time_axis (str, optional): Filtering axis. Default: ``"time"``.
+            sample_rate (float, optional): Explicit filter-design rate in Hz.
+                When ``None``, resolved from input signal sampling metadata.
+            lowpass_cutoff_hz (float): Low-pass cutoff, clipped below Nyquist by 1 Hz.
+            highpass_cutoff_hz (float): High-pass cutoff in Hz, strictly below Nyquist.
+            lowpass_order (int): Positive low-pass filter order.
+            highpass_order (int): Positive high-pass filter order.
+        """
         super().__init__()
         self.time_axis = time_axis
-        self.sample_rate = int(sample_rate)
+        self.sample_rate: float | None = (
+            validate_sample_rate(sample_rate) if sample_rate is not None else None
+        )
         self.lowpass_cutoff_hz = float(lowpass_cutoff_hz)
         self.highpass_cutoff_hz = float(highpass_cutoff_hz)
         self.lowpass_order = int(lowpass_order)
@@ -307,17 +426,25 @@ class TemporalFilter(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex input and the named temporal axis."""
         return AxisContract(required_axes=[self.time_axis], dtype_constraint="complex")
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain complex data and the temporal axis."""
         return AxisContract(required_axes=[self.time_axis], dtype_constraint="complex")
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Apply forward-backward low-pass and high-pass filtering."""
+        axis_name = x.axis_schema.resolve_axis_name(self.time_axis)
+        resolved_rate = (
+            self.sample_rate
+            if self.sample_rate is not None
+            else resolve_sampling(x, axis_name).require_rate_hz()
+        )
         metadata = x.metadata.copy()
         low_num_t, low_den_t, high_num_t, high_den_t = _temporal_filter_coefficients(
-            sample_rate=self.sample_rate,
+            sample_rate=resolved_rate,
             lowpass_cutoff_hz=self.lowpass_cutoff_hz,
             highpass_cutoff_hz=self.highpass_cutoff_hz,
             lowpass_order=self.lowpass_order,
@@ -326,7 +453,7 @@ class TemporalFilter(BaseTransform):
             device=x.device,
         )
 
-        time_dim = x.get_axis_index(self.time_axis)
+        time_dim = x.get_axis_index(axis_name)
         low_zi = lfilter_initial_state(low_num_t, low_den_t)
         high_zi = lfilter_initial_state(high_num_t, high_den_t)
         data = filter_along_axis_batched(
@@ -340,7 +467,7 @@ class TemporalFilter(BaseTransform):
                 name="TemporalFilter",
                 params={
                     "time_axis": self.time_axis,
-                    "sample_rate": self.sample_rate,
+                    "sample_rate": resolved_rate,
                     "lowpass_cutoff_hz": self.lowpass_cutoff_hz,
                     "highpass_cutoff_hz": self.highpass_cutoff_hz,
                     "lowpass_order": self.lowpass_order,
@@ -352,88 +479,17 @@ class TemporalFilter(BaseTransform):
         return RadioTensor(data.contiguous(), x.axis_schema, metadata)
 
 
-class WiFiPreprocess(BaseTransform):
-    """Stable WiFi sanitize chain shared by multiple preset owners."""
-
-    def __init__(
-        self,
-        *,
-        sample_rate: int,
-        lowpass_cutoff_hz: float,
-        highpass_cutoff_hz: float,
-        lowpass_order: int,
-        highpass_order: int,
-        skip_reader_ids: tuple[str, ...] = (),
-    ) -> None:
-        super().__init__()
-        self.sample_rate = int(sample_rate)
-        self.lowpass_cutoff_hz = float(lowpass_cutoff_hz)
-        self.highpass_cutoff_hz = float(highpass_cutoff_hz)
-        self.lowpass_order = int(lowpass_order)
-        self.highpass_order = int(highpass_order)
-
-    @property
-    def input_contract(self) -> AxisContract:
-        return AxisContract(required_axes=["time", "subc", "tx", "rx"], dtype_constraint="complex")
-
-    @property
-    def output_contract(self) -> AxisContract:
-        return AxisContract(required_axes=["time", "subc", "tx", "rx"], dtype_constraint="complex")
-
-    def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
-        normalized = SubcarrierL1Normalize()(x)
-        cleaned = AdjacentRxConjugate()(normalized)
-        filtered = TemporalFilter(
-            sample_rate=self.sample_rate,
-            lowpass_cutoff_hz=self.lowpass_cutoff_hz,
-            highpass_cutoff_hz=self.highpass_cutoff_hz,
-            lowpass_order=self.lowpass_order,
-            highpass_order=self.highpass_order,
-        )(cleaned)
-        filtered.metadata.transforms.append(
-            TransformRecord(
-                name="WiFiPreprocess",
-                params={
-                    "sample_rate": self.sample_rate,
-                    "lowpass_cutoff_hz": self.lowpass_cutoff_hz,
-                    "highpass_cutoff_hz": self.highpass_cutoff_hz,
-                    "lowpass_order": self.lowpass_order,
-                    "highpass_order": self.highpass_order,
-                },
-                timestamp=time.time(),
-            )
-        )
-        return filtered
-
-
 @registered_operator(
     required_axes=[],
 )
 class HampelFilter(BaseTransform):
-    """Hampel filter for outlier detection and removal in CSI time series.
+    """Replace magnitude outliers with a complex sample from the local median rank.
 
-    Uses a sliding window approach with Median Absolute Deviation (MAD)
-    to detect outliers along the specified axis and replace them with
-    the local median value.
-
-    For each point x[i], if |x[i] - median(window)| > threshold * MAD(window),
-    it is classified as an outlier and replaced with median(window).
-
-    Operates on the magnitude of complex data.
-
-    .. warning::
-        **NOT differentiable.** HampelFilter uses a Python ``for``-loop over
-        time steps and non-continuous operations (``median``, ``argsort``,
-        boolean indexing via ``torch.where``). Gradients will **not** flow
-        through this transform. Do **not** place it inside a training graph
-        or after a learnable layer if you need end-to-end backpropagation.
-        Use it only as a pre-processing step applied before gradient-based
-        training begins.
-
-    Reference:
-        Hampel, F.R., "The influence curve and its role in robust estimation",
-        JASA, 1974.
+    For each position, compare magnitude deviation with
+    ``threshold * 1.4826 * median_absolute_deviation`` in a truncated sliding
+    window. Outliers receive the original complex sample at the middle sorted
+    magnitude rank, retaining that sample's phase. Selection is discrete and is
+    not a smooth robust-loss operation.
     """
 
     def __init__(
@@ -462,6 +518,7 @@ class HampelFilter(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex data and the selected filtering axis."""
         return AxisContract(
             required_axes=[self.axis],
             dtype_constraint="complex",
@@ -469,13 +526,27 @@ class HampelFilter(BaseTransform):
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain complex dtype and the selected axis."""
         return AxisContract(
             required_axes=[self.axis],
             dtype_constraint="complex",
         )
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Replace local magnitude outliers without mutating the source tensor.
+
+        Args:
+            x (RadioTensor): Complex signal with the configured filtering axis.
+
+        Returns:
+            RadioTensor: Same-shaped complex data using truncated windows at boundaries.
+                For even boundary windows, replacement uses the upper-middle sorted
+                sample, while PyTorch median statistics use the lower-middle value.
+                Metadata is copied when tracking history, otherwise shared.
+
+        Raises:
+            DimensionError: If the selected axis is missing.
+        """
         data = x.as_tensor()
 
         if not x.axis_schema.has_axis(self.axis):
@@ -509,7 +580,9 @@ class HampelFilter(BaseTransform):
             med_idx = win_size // 2
             sorted_idx = window_mag.argsort(dim=0)
             gather_idx = sorted_idx[med_idx : med_idx + 1]
-            med_complex = torch.gather(window_csi, 0, gather_idx.expand_as(window_csi[:1])).squeeze(0)
+            med_complex = torch.gather(window_csi, 0, gather_idx.expand_as(window_csi[:1])).squeeze(
+                0
+            )
 
             result[i] = torch.where(is_outlier, med_complex, result[i])
 
@@ -541,18 +614,16 @@ class HampelFilter(BaseTransform):
     required_axes=[],
     required_meta=[],
     description=(
-        "Interpolate sparse pilot-grouped WiFi CSI onto the reader's canonical dense subcarrier grid."
+        "Interpolate sparse pilot-grouped WiFi CSI onto the "
+        "reader's canonical dense subcarrier grid."
     ),
 )
 class PilotSubcarrierInterpolate(BaseTransform):
-    """Repair pilot/null subcarriers in-place using explicit interpolation policy.
+    """Repair selected pilot/null positions on a copy of the existing subcarrier grid.
 
-    This operator does not densify the subcarrier axis. Instead, it:
-
-    - reads a small set of subcarrier indices that should be repaired from
-      explicit params or metadata;
-    - interpolates only those positions in-place;
-    - keeps the existing tensor shape and axis metadata unchanged.
+    The axis is not densified and source tensor storage is not modified. Real
+    values are interpolated directly; complex values use magnitude and unwrapped
+    phase interpolation.
     """
 
     def __init__(
@@ -562,31 +633,57 @@ class PilotSubcarrierInterpolate(BaseTransform):
         repair_indices: tuple[int, ...] | list[int] | None = None,
         metadata_key: str | None = "pilot_indices",
     ) -> None:
+        """Configure explicitly selected subcarrier repairs.
+
+        Args:
+            axis_name (str, optional): Subcarrier axis. Default: ``"subc"``.
+            method (str, optional): ``"linear"`` with at least two known points or
+                ``"cubic"`` with at least four. Default: ``"linear"``.
+            repair_indices (tuple[int, ...] or list[int], optional): Zero-based storage
+                positions to repair; overrides metadata, including when empty.
+            metadata_key (str, optional): Extra-metadata key used when explicit positions
+                are omitted. ``None`` disables lookup. Default: ``"pilot_indices"``.
+
+        Raises:
+            ValueError: If interpolation method is unsupported.
+        """
         super().__init__()
         if method not in {"cubic", "linear"}:
             raise ValueError("PilotSubcarrierInterpolate only supports method='cubic' or 'linear'")
         self.axis_name = axis_name
         self.method = method
-        self.repair_indices = None if repair_indices is None else tuple(int(index) for index in repair_indices)
+        self.repair_indices = None if repair_indices is None else tuple(repair_indices)
         self.metadata_key = None if metadata_key is None else str(metadata_key)
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require the configured subcarrier axis."""
         return AxisContract(
             required_axes=[self.axis_name],
         )
 
     @property
     def output_contract(self) -> AxisContract:
+        """Preserve the existing subcarrier axis and size."""
         return AxisContract(
             required_axes=[self.axis_name],
         )
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Interpolate selected grid positions from the remaining subcarriers.
+
+        Args:
+            x (RadioTensor): Real or complex signal. When repairs are requested, the
+                requested method's minimum number of known subcarriers must remain.
+
+        Returns:
+            RadioTensor: Copied or newly materialized data with unchanged shape and
+                schema. Complex interpolation uses unwrapped radians and magnitudes;
+                edge repairs extrapolate from nearest known points. Metadata is copied
+                and records repair positions and strategy even if no repairs are needed.
+        """
         subc_dim = x.get_axis_index(self.axis_name)
         values = x.as_tensor().movedim(subc_dim, -1).contiguous()
-        flat = values.reshape(-1, values.shape[-1])
         repair_indices = _resolve_repair_indices(
             metadata=x.metadata,
             subc_count=values.shape[-1],
@@ -597,6 +694,14 @@ class PilotSubcarrierInterpolate(BaseTransform):
         if not repair_indices:
             data = x.as_tensor().clone()
         else:
+            known_count = values.shape[-1] - len(repair_indices)
+            minimum = 2 if self.method == "linear" else 4
+            if known_count < minimum:
+                raise ValueError(
+                    f"PilotSubcarrierInterpolate method={self.method!r} requires at least "
+                    f"{minimum} known subcarriers, got {known_count}"
+                )
+            flat = values.reshape(-1, values.shape[-1])
             source_x = torch.arange(values.shape[-1], device=values.device, dtype=torch.float64)
             repair_idx_tensor = torch.tensor(repair_indices, device=values.device, dtype=torch.long)
             repair_x = repair_idx_tensor.to(dtype=torch.float64)
@@ -644,7 +749,9 @@ class PilotSubcarrierInterpolate(BaseTransform):
             "pilot_indices": list(repair_indices),
             "method": self.method,
             "metadata_key": self.metadata_key,
-            "strategy": strategy if repair_indices else ("magnitude_phase_unwrap" if x.as_tensor().is_complex() else "amplitude_only"),
+            "strategy": strategy
+            if repair_indices
+            else ("magnitude_phase_unwrap" if x.as_tensor().is_complex() else "amplitude_only"),
             "interpolated": bool(repair_indices),
             "reader_id": metadata.reader_id,
             "capture_device": metadata.capture_device,
@@ -668,7 +775,11 @@ class PilotSubcarrierInterpolate(BaseTransform):
         )
 
         axis_metadata = dict(x.axis_schema.axis_metadata)
-        schema = AxisSchema(x.axis_schema.axes, axis_metadata=axis_metadata) if axis_metadata else x.axis_schema
+        schema = (
+            AxisSchema(x.axis_schema.axes, axis_metadata=axis_metadata)
+            if axis_metadata
+            else x.axis_schema
+        )
 
         return RadioTensor(data=data, axis_schema=schema, metadata=metadata)
 
@@ -679,6 +790,4 @@ __all__ = [
     "PilotSubcarrierInterpolate",
     "SubcarrierL1Normalize",
     "TemporalFilter",
-    "WiFiPreprocess",
-    "wifi_preprocess_batch",
 ]

@@ -1,0 +1,9 @@
+task_id: classification/activity
+label_file: activity30-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- volunteer_id
+- scene_id
+- source_file

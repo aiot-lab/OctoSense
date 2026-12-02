@@ -1,0 +1,126 @@
+{
+  "source_document": "FallDar Dataset (updated 2021-10-31), distributed as FallDataset.pdf",
+  "dates": {
+    "20200525": {
+      "page": 2,
+      "nonfall": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22
+      ],
+      "fall": []
+    },
+    "20200526": {
+      "page": 2,
+      "nonfall": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "fall": []
+    },
+    "20200601": {
+      "page": 3,
+      "nonfall": [],
+      "fall": [
+        1
+      ]
+    },
+    "20200614": {
+      "page": 3,
+      "nonfall": [],
+      "fall": [
+        1,
+        2
+      ]
+    },
+    "20200623": {
+      "page": 4,
+      "nonfall": [
+        1,
+        2,
+        3
+      ],
+      "fall": []
+    },
+    "20200705": {
+      "page": 4,
+      "nonfall": [],
+      "fall": [
+        1,
+        2,
+        3
+      ]
+    },
+    "20200706": {
+      "page": 4,
+      "nonfall": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "fall": []
+    },
+    "20200708": {
+      "page": 4,
+      "nonfall": [],
+      "fall": [
+        1,
+        2
+      ]
+    },
+    "20200709": {
+      "page": 4,
+      "nonfall": [],
+      "fall": [
+        1,
+        2
+      ]
+    },
+    "20200712": {
+      "page": 5,
+      "nonfall": [
+        1
+      ],
+      "fall": []
+    },
+    "20200713": {
+      "page": 5,
+      "nonfall": [
+        6
+      ],
+      "fall": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ]
+    }
+  },
+  "source_document_sha256": "0c277eb24b01b873f7e832d143c1a5ce75ca55b7177bf007320d9075599918ac",
+  "source_url": "https://www.sdp8.org/Dataset?id=dfe4621e-4774-4ef4-b064-e4a082c12335"
+}
