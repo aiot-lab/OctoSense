@@ -1,26 +1,21 @@
-"""Shared transform boundary contracts."""
+"""Shared transform provenance records."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
-@dataclass(frozen=True)
-class TransformContract:
-    """Declarative transform requires/updates contract."""
+@dataclass
+class TransformRecord:
+    """One provenance record for a semantic transform application."""
 
-    requires: dict[str, object] = field(default_factory=dict)
-    updates: dict[str, object] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "requires", {str(key): value for key, value in self.requires.items()})
-        object.__setattr__(self, "updates", {str(key): value for key, value in self.updates.items()})
-
-    def to_dict(self) -> dict[str, dict[str, object]]:
-        return {
-            "requires": dict(self.requires),
-            "updates": dict(self.updates),
-        }
+    name: str
+    params: dict[str, Any] = field(default_factory=dict)
+    consumed_axes: list[str] = field(default_factory=list)
+    produced_axes: list[str] = field(default_factory=list)
+    derivation: str = ""
+    timestamp: float = 0.0
 
 
-__all__ = ["TransformContract"]
+__all__ = ["TransformRecord"]

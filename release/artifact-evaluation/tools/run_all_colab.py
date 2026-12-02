@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Run the dataset notebooks and OPERAnet UWB2 reproduction in one Colab session.
+
+Designed to run inside ONE Drive-mounted Colab Free T4 runtime (Standard RAM,
+High-RAM OFF) so the user only authorizes Google Drive once. Each notebook runs
+in a fresh isolated Python kernel via ``nbclient`` (freeing GPU VRAM and CPU RAM
+between datasets), cleans ``/content/datasets/<dataset_id>`` immediately after
+completion, and writes executed notebooks + ``batch_run_status.json`` to Drive.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+TOOLS_DIR = Path(__file__).resolve().parent
+AE_ROOT = TOOLS_DIR.parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from candidate_runtime import archive_receipt_payload, identify_candidate  # noqa: E402
+
+_HEX64_CHARS = frozenset("0123456789abcdef")
+_HEAD_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
+_FULL_HASH_THRESHOLD_BYTES = 2 * _HEAD_TAIL_WINDOW_BYTES
+PAIRED_DATASETS = frozenset({"octonet", "widar3", "widargait", "mmfi", "xrf55", "hupr"})
+
+ERROR_DETECTION_NOTEBOOK: tuple[str, str] = (
+    "00_semantic_error_detection.ipynb",
+    "semantic_error_detection",
+)
+
+# Ordered from smallest effective archive to largest across the 10 paper-supported datasets.
+ORDERED_NOTEBOOKS: tuple[tuple[str, str], ...] = (
+    ("10_falldar.ipynb", "falldar"),
+    ("01_octonet.ipynb", "octonet"),
+    ("07_operanet.ipynb", "operanet"),
+    ("09_signfi.ipynb", "signfi"),
+    ("04_mmfi.ipynb", "mmfi"),
+    ("03_widargait.ipynb", "widargait"),
+    ("05_xrf55.ipynb", "xrf55"),
+    ("08_csi_bench.ipynb", "csi_bench"),
+    ("06_hupr.ipynb", "hupr"),
+    ("02_widar3.ipynb", "widar3"),
+)
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
+
+
+def _validate_extract_receipt(ds_id: str, receipt: object) -> bool:
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("owner") != "octosense_colab_ae":
+        return False
+    if receipt.get("archive") != f"{ds_id}.tar.zst":
+        return False
+    size = receipt.get("archive_size")
+    if type(size) is not int or size <= 0:
+        return False
+    wildcards = receipt.get("wildcards")
+    if wildcards is not None and not (
+        isinstance(wildcards, list) and all(isinstance(item, str) for item in wildcards)
+    ):
+        return False
+    if size <= _FULL_HASH_THRESHOLD_BYTES:
+        return (
+            _is_hex64(receipt.get("archive_sha256"))
+            and "archive_head_tail_sha256" not in receipt
+            and "head_tail_window_bytes" not in receipt
+        )
+    return (
+        _is_hex64(receipt.get("archive_head_tail_sha256"))
+        and type(receipt.get("head_tail_window_bytes")) is int
+        and receipt.get("head_tail_window_bytes") == _HEAD_TAIL_WINDOW_BYTES
+        and "archive_sha256" not in receipt
+    )
+
+
+def _ensure_nbclient() -> None:
+    try:
+        import ipykernel  # noqa: F401
+        import nbclient  # noqa: F401
+        import nbformat  # noqa: F401
+    except ImportError:
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "nbclient", "nbformat", "ipykernel"],
+            check=True,
+        )
+
+
+def _extract_error_info(nb: Any) -> dict[str, Any] | None:
+    for idx, cell in enumerate(nb.cells):
+        if cell.get("cell_type") != "code":
+            continue
+        for out in cell.get("outputs", []):
+            if out.get("output_type") == "error":
+                tb = "\n".join(out.get("traceback", []))
+                return {
+                    "cell_index": idx,
+                    "cell_id": cell.get("id"),
+                    "ename": out.get("ename"),
+                    "evalue": out.get("evalue"),
+                    "traceback_tail": tb[-3000:],
+                }
+    return None
+
+
+def _extract_last_stdout(nb: Any) -> str:
+    chunks: list[str] = []
+    for cell in nb.cells:
+        if cell.get("cell_type") != "code":
+            continue
+        for out in cell.get("outputs", []):
+            if out.get("output_type") == "stream" and out.get("name") == "stdout":
+                text = out.get("text", "")
+                if isinstance(text, list):
+                    text = "".join(text)
+                if text.strip():
+                    chunks.append(text.strip())
+    joined = "\n---\n".join(chunks)
+    return joined[-4000:]
+
+
+def _candidate_module(nb: Any, candidate: str) -> str | None:
+    prefixes = (
+        f"[OctoSense] sha256={candidate} module=",
+        f"[CANDIDATE] sha256={candidate} module=",
+    )
+    for cell in nb.cells:
+        for out in cell.get("outputs", []):
+            if out.get("output_type") != "stream" or out.get("name") != "stdout":
+                continue
+            for line in "".join(out.get("text", "")).splitlines():
+                for prefix in prefixes:
+                    if line.startswith(prefix):
+                        return line.removeprefix(prefix)
+    return None
+
+
+def _write_status(status_path: Path, payload: dict[str, Any]) -> None:
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    status_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _summaries(directory: Path) -> dict[Path, int]:
+    return {
+        path: path.stat().st_mtime_ns
+        for path in (
+            *directory.glob("*_summary.json"),
+            *directory.glob("semantic_error_audit.json"),
+            *directory.glob("rfcrate_uwb2/*/summary.json"),
+        )
+        if path.name != "paired_summary.json"
+    }
+
+
+def _expected_pairs(notebook: Path) -> list[str]:
+    for cell in json.loads(notebook.read_text())["cells"]:
+        if cell.get("cell_type") != "code":
+            continue
+        for node in ast.parse("".join(cell["source"])).body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "SELECTED_PAIRS"
+                for target in node.targets
+            ):
+                return ast.literal_eval(node.value)
+    return []
+
+
+def _progress(completed: int, total: int, label: str) -> None:
+    if os.environ.get("OCTOSENSE_PROGRESS_JSON") == "1":
+        print(
+            "@@OCTOSENSE_PROGRESS@@ "
+            + json.dumps(
+                {
+                    "completed": completed,
+                    "total": total,
+                    "label": label,
+                }
+            ),
+            flush=True,
+        )
+    else:
+        filled = 20 * completed // total
+        print(f"[{'#' * filled}{'-' * (20 - filled)}] {completed}/{total} {label}", flush=True)
+
+
+def run_batch(
+    *,
+    notebooks_dir: Path,
+    results_dir: Path,
+    candidate_root: Path,
+    selected_datasets: list[str] | None = None,
+    skip_completed: bool = True,
+    cell_timeout: int = 3600,
+    clean_extracted: bool = True,
+    include_error_detection: bool = False,
+    include_paired: bool = False,
+) -> dict[str, Any]:
+    candidate_root = candidate_root.resolve()
+    notebooks_dir = notebooks_dir.resolve()
+    if (
+        TOOLS_DIR != candidate_root / "release" / "artifact-evaluation" / "tools"
+        or notebooks_dir != candidate_root / "release" / "artifact-evaluation" / "colab"
+    ):
+        raise ValueError("Run the batch runner and notebooks from the same OctoSense checkout.")
+    candidate, wheel = identify_candidate(candidate_root)
+    results_dir = results_dir.resolve()
+    print(f"[OctoSense] sha256={candidate} runner={Path(__file__).resolve()}", flush=True)
+    _ensure_nbclient()
+    import nbformat
+    from nbclient import NotebookClient
+
+    executed_dir = results_dir / "executed_notebooks"
+    executed_dir.mkdir(parents=True, exist_ok=True)
+    status_path = results_dir / "batch_run_status.json"
+
+    # Load previous status if resuming a batch
+    previous_runs: dict[str, dict[str, Any]] = {}
+    if status_path.is_file():
+        try:
+            old = json.loads(status_path.read_text(encoding="utf-8"))
+            if old.get("candidate_sha256") == candidate:
+                for item in old.get("runs", []):
+                    if isinstance(item, dict) and item.get("dataset_id"):
+                        previous_runs[str(item["dataset_id"])] = item
+        except Exception:
+            pass
+
+    all_notebooks = (
+        (ERROR_DETECTION_NOTEBOOK, *ORDERED_NOTEBOOKS)
+        if include_error_detection
+        else ORDERED_NOTEBOOKS
+    )
+    selected_set = set(selected_datasets) if selected_datasets else None
+    if selected_set is not None:
+        valid_selectors = {ds_id for _, ds_id in all_notebooks} | {
+            nb_name for nb_name, _ in all_notebooks
+        }
+        unknown = sorted(selected_set - valid_selectors)
+        if unknown:
+            raise ValueError(f"Unknown --datasets entries: {unknown}")
+    queue = [
+        (nb_name, ds_id)
+        for nb_name, ds_id in all_notebooks
+        if selected_set is None
+        or ds_id == "semantic_error_detection"
+        or ds_id in selected_set
+        or nb_name in selected_set
+    ]
+    if not queue:
+        raise ValueError(f"No notebooks matched --datasets={selected_datasets!r}")
+
+    child_env = dict(
+        os.environ,
+        MPLBACKEND="Agg",
+        OCTOSENSE_CANDIDATE_ROOT=str(candidate_root),
+        OCTOSENSE_CANDIDATE_SHA256=candidate,
+        OCTOSENSE_RESULTS_DIR=str(results_dir),
+        OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
+    )
+    child_env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    child_env.pop("PYTHONPATH", None)
+
+    started_at = datetime.now(UTC).isoformat()
+    runs_by_id: dict[str, dict[str, Any]] = dict(previous_runs)
+    canonical_ids = [ds_id for _, ds_id in (ERROR_DETECTION_NOTEBOOK, *ORDERED_NOTEBOOKS)]
+    canonical_id_set = set(canonical_ids)
+
+    def _build_status_payload(*, current: str | None) -> dict[str, Any]:
+        ordered_ids = [d for d in canonical_ids if d in runs_by_id]
+        extra_ids = sorted(d for d in runs_by_id if d not in canonical_id_set)
+        all_runs = [runs_by_id[d] for d in (*ordered_ids, *extra_ids)]
+        selected_runs = [runs_by_id[d] for _, d in queue if d in runs_by_id]
+        return {
+            "started_at": started_at,
+            "updated_at": datetime.now(UTC).isoformat(),
+            "current": current,
+            "candidate_sha256": candidate,
+            "candidate_wheel": wheel.name if wheel else None,
+            "include_paired": include_paired,
+            "passed": sum(1 for v in all_runs if v.get("status") == "passed"),
+            "failed": sum(1 for v in all_runs if v.get("status") != "passed"),
+            "selected_passed": sum(1 for v in selected_runs if v.get("status") == "passed"),
+            "selected_failed": sum(1 for v in selected_runs if v.get("status") != "passed"),
+            "runs": all_runs,
+        }
+
+    def _valid_summary_payload(
+        ds_id: str,
+        summary_path: Path,
+        run_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if ds_id == "semantic_error_detection":
+            if payload.get("total_cases") != 24 or payload.get("caught_before_training") != 24:
+                return None
+            return payload
+        if payload.get("dataset_id") != ds_id:
+            return None
+        if not _validate_extract_receipt(ds_id, payload.get("extract_receipt")):
+            return None
+        if ds_id == "operanet":
+            if (
+                not run_id
+                or summary_path != results_dir / ds_id / "rfcrate_uwb2" / run_id / "summary.json"
+                or payload.get("run_id") != run_id
+                or payload.get("candidate_sha256") != candidate
+                or payload.get("status") != "completed"
+                or not all(
+                    payload.get(key) is True
+                    for key in (
+                        "labels_match",
+                        "predictions_match",
+                        "evaluated_sample_counts_match",
+                        "test_split_counts_match",
+                    )
+                )
+            ):
+                return None
+            arms = payload.get("arms")
+            if not isinstance(arms, dict) or any(
+                not isinstance(arms.get(lane), dict) or arms[lane].get("status") != "completed"
+                for lane in ("octosense", "official")
+            ):
+                return None
+        return payload
+
+    def _paired_receipt(ds_id: str, nb_path: Path, run_id: str | None) -> dict[str, Any] | None:
+        path = results_dir / ds_id / "paired_summary.json"
+        try:
+            payload = json.loads(path.read_text())
+            expected = _expected_pairs(nb_path)
+            if (
+                not expected
+                or not run_id
+                or payload.get("status") != "completed"
+                or payload.get("run_id") != run_id
+                or payload.get("candidate_sha256") != candidate
+                or payload.get("selected_pairs") != expected
+                or set(payload.get("pairs", {})) != set(expected)
+            ):
+                return None
+            for pair in expected:
+                protocol_path = (
+                    candidate_root
+                    / "release/artifact-evaluation/pairs/_neutral/protocol"
+                    / f"{pair}.json"
+                )
+                epochs = json.loads(protocol_path.read_text())["epochs"]
+                arms = payload["pairs"][pair]
+                if arms["with_octosense"].get("batch_size") != arms["without_octosense"].get(
+                    "batch_size"
+                ):
+                    return None
+                for arm in ("with_octosense", "without_octosense"):
+                    record = arms[arm]
+                    result = Path(record["result_file"]).resolve()
+                    if (
+                        record.get("status") != "completed"
+                        or record.get("epochs") != epochs
+                        or type(record.get("batch_size")) is not int
+                        or record["batch_size"] <= 0
+                        or not result.is_relative_to(results_dir / ds_id / "paired_ae")
+                        or record.get("sha256") != _sha256(result)
+                    ):
+                        return None
+            return payload
+        except (OSError, ValueError, TypeError, KeyError, SyntaxError):
+            return None
+
+    for pos, (nb_name, ds_id) in enumerate(queue, 1):
+        nb_path = notebooks_dir / nb_name
+        ds_results_dir = results_dir / ds_id
+        existing_summaries = _summaries(ds_results_dir)
+        previous_summary = Path(runs_by_id.get(ds_id, {}).get("summary_file") or "")
+
+        previous = runs_by_id.get(ds_id, {})
+        paired_required = include_paired and ds_id in PAIRED_DATASETS
+        reusable = False
+        if skip_completed and previous.get("status") == "passed":
+            try:
+                executed = executed_dir / nb_name
+                summary_payload = _valid_summary_payload(
+                    ds_id, previous_summary, previous.get("run_id")
+                )
+                # Legacy receipts are rerun: never sign artifacts left by an older run.
+                reusable = (
+                    previous.get("notebook") == nb_name
+                    and previous.get("executed_notebook") == str(executed)
+                    and previous_summary in existing_summaries
+                    and previous.get("source_notebook_sha256") == _sha256(nb_path)
+                    and previous.get("executed_notebook_sha256") == _sha256(executed)
+                    and previous.get("summary_sha256") == _sha256(previous_summary)
+                    and summary_payload is not None
+                    and summary_payload == previous.get("summary")
+                )
+                if reusable:
+                    saved_nb = nbformat.read(executed, as_version=4)
+                    reusable = (
+                        _extract_error_info(saved_nb) is None
+                        and bool(previous.get("octosense_module"))
+                        and _candidate_module(saved_nb, candidate) == previous["octosense_module"]
+                    )
+                if reusable and paired_required:
+                    paired = _paired_receipt(ds_id, nb_path, previous.get("run_id"))
+                    reusable = (
+                        paired is not None
+                        and previous.get("paired_summary") == paired
+                        and previous.get("paired_summary_sha256")
+                        == _sha256(ds_results_dir / "paired_summary.json")
+                    )
+                if reusable and ds_id != "semantic_error_detection":
+                    drive_dataset_root_env = os.environ.get(
+                        "OCTOSENSE_DRIVE_DATASET_ROOT", ""
+                    ).strip()
+                    drive_dataset_root = (
+                        Path(drive_dataset_root_env)
+                        if drive_dataset_root_env
+                        else Path("/content/drive/MyDrive/OctoSense/datasets")
+                    )
+                    archive_path = drive_dataset_root / f"{ds_id}.tar.zst"
+                    recorded_receipt = (
+                        summary_payload.get("extract_receipt")
+                        if isinstance(summary_payload, dict)
+                        else None
+                    )
+                    if not archive_path.is_file() or not _validate_extract_receipt(
+                        ds_id, recorded_receipt
+                    ):
+                        reusable = False
+                    else:
+                        assert isinstance(recorded_receipt, dict)
+                        recorded_wildcards = recorded_receipt.get("wildcards")
+                        reusable = (
+                            archive_receipt_payload(archive_path, recorded_wildcards)
+                            == recorded_receipt
+                        )
+                        if reusable and paired_required and ds_id == "xrf55":
+                            # Loose publisher arrays have no archive receipt and must be rechecked.
+                            supplement = drive_dataset_root / "xrf55_preprocessed.tar.zst"
+                            paired_archive = (
+                                archive_receipt_payload(supplement, None)
+                                if supplement.is_file() else recorded_receipt
+                            )
+                            reusable = (
+                                previous["paired_summary"].get("input_archive") == paired_archive
+                            )
+            except (OSError, ValueError, TypeError):
+                reusable = False
+        if reusable:
+            print(
+                f"[{pos}/{len(queue)}] SKIP {nb_name} "
+                f"(already passed; summary={previous_summary.name})",
+                flush=True,
+            )
+            _progress(pos, len(queue), f"{nb_name} — skipped, matching completed run")
+            continue
+
+        if not nb_path.is_file():
+            entry = {
+                "dataset_id": ds_id,
+                "notebook": nb_name,
+                "status": "missing_notebook",
+                "error": f"Notebook not found: {nb_path}",
+            }
+            runs_by_id[ds_id] = entry
+            _write_status(status_path, _build_status_payload(current=None))
+            print(f"[{pos}/{len(queue)}] MISSING {nb_path}", flush=True)
+            _progress(pos, len(queue), f"{nb_name} — failed, notebook missing")
+            continue
+
+        print(f"\n{'=' * 72}", flush=True)
+        print(f"[{pos}/{len(queue)}] RUNNING {nb_name} (dataset={ds_id})", flush=True)
+        print(f"{'=' * 72}", flush=True)
+        _progress(pos - 1, len(queue), f"{nb_name} — starting")
+
+        runs_by_id[ds_id] = {
+            "dataset_id": ds_id,
+            "notebook": nb_name,
+            "status": "running",
+            "started_at": datetime.now(UTC).isoformat(),
+        }
+        _write_status(status_path, _build_status_payload(current=ds_id))
+
+        t0 = time.perf_counter()
+        run_id = uuid4().hex
+        child_env["OCTOSENSE_RUN_ID"] = run_id
+        source_notebook_sha256 = _sha256(nb_path)
+        nb = nbformat.read(str(nb_path), as_version=4)
+        for cell in nb.cells:
+            if cell.cell_type == "code":
+                cell.outputs = []
+                cell.execution_count = None
+
+        def report_cell(*, cell, cell_index, pos=pos, nb_name=nb_name):
+            title = next(
+                (
+                    line.removeprefix("# @title").strip()
+                    for line in cell.source.splitlines()
+                    if line.startswith("# @title")
+                ),
+                f"cell {cell_index + 1}",
+            )
+            _progress(pos - 1, len(queue), f"{nb_name} — {title}")
+
+        client = NotebookClient(
+            nb,
+            timeout=None if ds_id == "operanet" or paired_required else cell_timeout,
+            kernel_name="python3",
+            allow_errors=False,
+            on_cell_execute=report_cell,
+        )
+        client.km = client.create_kernel_manager()
+        client.km.kernel_spec.argv = [
+            sys.executable,
+            "-m",
+            "ipykernel_launcher",
+            "-f",
+            "{connection_file}",
+        ]
+        fatal_exc: str | None = None
+        try:
+            client.execute(
+                cwd="/content" if Path("/content").is_dir() else str(results_dir), env=child_env
+            )
+        except Exception as exc:
+            fatal_exc = f"{type(exc).__name__}: {exc}"
+
+        elapsed = round(time.perf_counter() - t0, 2)
+        out_nb_path = executed_dir / nb_name
+        nbformat.write(nb, str(out_nb_path))
+
+        err_info = _extract_error_info(nb)
+        summaries = _summaries(ds_results_dir)
+        summary_files = sorted(
+            (path for path, mtime in summaries.items() if existing_summaries.get(path) != mtime),
+            key=summaries.__getitem__,
+        )
+        summary_payload = (
+            _valid_summary_payload(ds_id, summary_files[-1], run_id) if summary_files else None
+        )
+        missing_summary_err = (
+            None
+            if summary_payload is not None
+            else {"missing_summary": f"No fresh valid summary JSON written under {ds_results_dir}"}
+        )
+        paired_payload = _paired_receipt(ds_id, nb_path, run_id) if paired_required else None
+        if paired_required and paired_payload is None:
+            missing_summary_err = {
+                "missing_paired_summary": "Paired runs have no complete receipt for this run."
+            }
+
+        module = _candidate_module(nb, candidate)
+        if module is None and fatal_exc is None and err_info is None:
+            fatal_exc = "Child notebook did not report the expected OctoSense runtime identity."
+        status = (
+            "passed"
+            if (
+                fatal_exc is None
+                and err_info is None
+                and summary_payload is not None
+                and (not paired_required or paired_payload is not None)
+            )
+            else "failed"
+        )
+        entry = {
+            "dataset_id": ds_id,
+            "notebook": nb_name,
+            "run_id": run_id,
+            "source_notebook_sha256": source_notebook_sha256,
+            "status": status,
+            "elapsed_sec": elapsed,
+            "finished_at": datetime.now(UTC).isoformat(),
+            "executed_notebook": str(out_nb_path),
+            "summary_file": str(summary_files[-1]) if summary_files else None,
+            "summary": summary_payload,
+            "octosense_module": module,
+            "error": err_info or ({"fatal": fatal_exc} if fatal_exc else missing_summary_err),
+            "stdout_tail": _extract_last_stdout(nb),
+            "paired_requested": paired_required,
+        }
+        if paired_payload is not None:
+            entry["paired_summary"] = paired_payload
+            entry["paired_summary_sha256"] = _sha256(ds_results_dir / "paired_summary.json")
+        if status == "passed":
+            entry["executed_notebook_sha256"] = _sha256(out_nb_path)
+            entry["summary_sha256"] = _sha256(summary_files[-1])
+        runs_by_id[ds_id] = entry
+
+        if clean_extracted:
+            for local_dir in (Path("/content/datasets") / ds_id, Path("/content/outputs") / ds_id):
+                if local_dir.exists():
+                    shutil.rmtree(local_dir, ignore_errors=True)
+                    print(f"[CLEAN] Removed {local_dir}", flush=True)
+
+        free_gb = shutil.disk_usage("/content" if Path("/content").exists() else ".").free / (
+            1024.0**3
+        )
+        entry["free_disk_gb_after"] = round(free_gb, 1)
+
+        final_payload = _build_status_payload(current=None)
+        _write_status(status_path, final_payload)
+        print(
+            f"[{pos}/{len(queue)}] {status.upper()} {nb_name} "
+            f"in {elapsed:.1f}s | free_disk={free_gb:.1f} GB",
+            flush=True,
+        )
+        if err_info:
+            print(
+                f"  ERROR cell={err_info['cell_index']} "
+                f"({err_info['ename']}): {err_info['evalue']}",
+                flush=True,
+            )
+        if status == "passed":
+            print(f"  Summary: {entry['summary_file']}", flush=True)
+        _progress(pos, len(queue), f"{nb_name} — {status}")
+
+    _write_status(status_path, _build_status_payload(current=None))
+    return json.loads(status_path.read_text(encoding="utf-8"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--candidate-root",
+        type=Path,
+        default=Path(os.environ.get("OCTOSENSE_CANDIDATE_ROOT") or AE_ROOT.parents[1]),
+    )
+    parser.add_argument(
+        "--notebooks-dir",
+        type=Path,
+        default=AE_ROOT / "colab",
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=Path("/content/drive/MyDrive/OctoSense-results"),
+    )
+    parser.add_argument(
+        "--datasets",
+        nargs="*",
+        default=None,
+        help="Optional subset of dataset IDs or notebook filenames to run",
+    )
+    parser.add_argument(
+        "--no-skip-completed",
+        action="store_true",
+        default=False,
+    )
+    parser.add_argument("--cell-timeout", type=int, default=3600)
+    parser.add_argument("--keep-extracted", action="store_true", default=False)
+    parser.add_argument("--include-error-detection", action="store_true", default=False)
+    parser.add_argument("--include-paired", action="store_true", default=False)
+    args = parser.parse_args()
+
+    result = run_batch(
+        notebooks_dir=args.notebooks_dir,
+        results_dir=args.results_dir,
+        candidate_root=args.candidate_root,
+        selected_datasets=args.datasets,
+        skip_completed=not args.no_skip_completed,
+        cell_timeout=args.cell_timeout,
+        clean_extracted=not args.keep_extracted,
+        include_error_detection=args.include_error_detection,
+        include_paired=args.include_paired,
+    )
+    print("\n=== BATCH SUMMARY ===", flush=True)
+    print(
+        json.dumps(
+            {
+                "passed": result.get("selected_passed"),
+                "failed": result.get("selected_failed"),
+                "statuses": {r["dataset_id"]: r["status"] for r in result.get("runs", [])},
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
+    return 0 if result.get("selected_failed", 0) == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

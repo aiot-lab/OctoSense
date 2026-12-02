@@ -1,0 +1,112 @@
+{
+  "entries": [
+    {
+      "paths": [
+        "CSI/20181109/user2/user2-6-4-4-2-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181109%2Fuser2.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "user2/user2-6-4-4-2-r1.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181109/user3/user3-1-3-1-8-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181109%2Fuser3.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "user3/user3-1-3-1-8-r5.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181209/user6/user6-3-1-1-5-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181209.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "20181209/user6/user6-3-1-1-5-r5.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181211/user8/user8-1-1-1-1-r5.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181211.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "20181211/user8/user8-1-1-1-1-r5.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181211/user8/user8-3-3-3-5-r2.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181211.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "20181211/user8/user8-3-3-3-5-r2.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181211/user9/user9-1-1-1-1-r1.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181211.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "20181211/user9/user9-1-1-1-1-r1.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "CSI/20181118/user2/user2-3-5-3-4-r4.dat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181118.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "20181118/user2/user2-3-5-3-4-r4.dat",
+      "archive_crc32": 0
+    },
+    {
+      "paths": [
+        "BVP/20181211-VS/6-link/user8/user8-5-3-5-5-1-1e-07-100-20-100000-L0.mat",
+        "BVP/20181211-VS/user8/user8-5-3-5-5-1-1e-07-100-20-100000-L0.mat"
+      ],
+      "upstream_size_bytes": 0,
+      "evidence_kind": "publisher_archive_entry_size",
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+      "observed_on": "2026-11-23",
+      "archive_member": "BVP/20181211-VS/6-link/user8/user8-5-3-5-5-1-1e-07-100-20-100000-L0.mat",
+      "archive_crc32": 0,
+      "index_sha256": "bfd422ab6014507858cdd3b14d7e264c396e34a6f6b099a31ae983384c3a3e34",
+      "index_hash_kind": "decompressed_publisher_archive_inventory_JSON; not raw central-directory bytes",
+      "payload_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "archive_sha256": "a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3",
+      "publisher_range_evidence": {
+        "member": "BVP/20181211-VS/6-link/user8/user8-5-3-5-5-1-1e-07-100-20-100000-L0.mat",
+        "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+        "range_start": 387889199,
+        "range_end": 387889327,
+        "range_bytes": 129,
+        "content_range": "bytes 387889199-387889327/402902758",
+        "http_status": 206,
+        "publisher_range_sha256": "3f2de5aee4cdc3d0057720f16aaceec1b2e613b47623345c78ab72670460719a",
+        "local_archive_range_sha256": "3f2de5aee4cdc3d0057720f16aaceec1b2e613b47623345c78ab72670460719a",
+        "exact_byte_match": true,
+        "member_uncompressed_size": 0,
+        "member_crc32": 0,
+        "member_uncompressed_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  ]
+}

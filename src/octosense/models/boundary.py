@@ -1,33 +1,47 @@
-"""Internal model-boundary contracts and validators behind load dispatch."""
+"""Declarative, dataset-agnostic model-boundary contracts and validators."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Buffer, Mapping
 from dataclasses import asdict, dataclass
+from numbers import Integral
+from typing import Literal, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
 import torch
 from torch import nn
 
 from octosense.core.contracts.model import ModelInputContract, ModelOutputContract
 from octosense.core.errors import DimensionError
+from octosense.models._task_head import normalize_target_schema
+
+ArchetypeKind = Literal["image_2d", "conv1d_bcl", "sequence_btf", "mlp"]
+SequenceShapeMode = Literal["fixed_shape", "shape_or_feature", "feature_only"]
+DtypeKind = Literal["real", "complex"]
 
 
-@dataclass(frozen=True)
-class ModelBoundarySpec:
-    """Resolved boundary metadata for one model family plus entry overrides."""
+@runtime_checkable
+class _SupportsTrunc(Protocol):
+    def __trunc__(self) -> int: ...
 
-    model_id: str
-    input_contract: ModelInputContract
-    output_contract: ModelOutputContract
-    required_entry_overrides: tuple[str, ...] = ()
-    optional_entry_overrides: tuple[str, ...] = ()
-    unresolved_entry_overrides: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, object]:
-        payload = asdict(self)
-        payload["input_contract"] = self.input_contract.to_dict()
-        payload["output_contract"] = self.output_contract.to_dict()
-        return payload
+def _dimension_int(value: object) -> int:
+    if isinstance(value, (str, Buffer, SupportsInt, SupportsIndex, _SupportsTrunc)):
+        return int(value)
+    raise TypeError(f"Expected an integer-compatible dimension, got {type(value).__name__}")
+
+
+def _validate_positive_int(value: object, *, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{key} must be a positive int, got {value!r}")
+    parsed = int(value)
+    if parsed <= 0:
+        raise ValueError(f"{key} must be a positive int, got {parsed}")
+    return parsed
+
+
+def _validate_optional_num_classes(entry_overrides: Mapping[str, object]) -> None:
+    if entry_overrides.get("num_classes") is not None:
+        _validate_positive_int(entry_overrides["num_classes"], key="num_classes")
 
 
 def _normalize_optional_int_tuple(
@@ -46,93 +60,490 @@ def _normalize_optional_int_tuple(
     return normalized
 
 
-def _build_resnet18_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundarySpec:
-    fixed_sizes: dict[str, int] = {}
-    if entry_overrides.get("in_channels") is not None:
-        fixed_sizes["channel"] = int(entry_overrides["in_channels"])
-    return ModelBoundarySpec(
+@dataclass(frozen=True)
+class ModelBoundarySpec:
+    """Resolved boundary metadata for one model family plus entry overrides."""
+
+    model_id: str
+    input_contract: ModelInputContract
+    output_contract: ModelOutputContract
+    required_entry_overrides: tuple[str, ...] = ()
+    optional_entry_overrides: tuple[str, ...] = ()
+    unresolved_entry_overrides: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize boundary metadata with nested input and output contract dictionaries."""
+        payload = asdict(self)
+        payload["input_contract"] = self.input_contract.to_dict()
+        payload["output_contract"] = self.output_contract.to_dict()
+        return payload
+
+
+@dataclass(frozen=True)
+class ModelArchetypeSpec:
+    """Dataset-agnostic topological contract specification for one canonical architecture."""
+
+    model_id: str
+    archetype: ArchetypeKind
+    dtype_kind: DtypeKind = "real"
+    sequence_shape_mode: SequenceShapeMode = "fixed_shape"
+    requires_image_size: bool = False
+    supports_structured_output: bool = False
+    optional_entry_overrides: tuple[str, ...] = ()
+    notes: str = ""
+
+
+MODEL_ARCHETYPE_SPECS: dict[str, ModelArchetypeSpec] = {
+    # Image-like 2D (BCHW) architectures
+    "resnet18": ModelArchetypeSpec(
         model_id="resnet18",
-        input_contract=ModelInputContract(
+        archetype="image_2d",
+        supports_structured_output=True,
+        optional_entry_overrides=("in_channels", "target_schema"),
+        notes=(
+            "Height and width remain task-specific; only the channel count is fixed once known."
+        ),
+    ),
+    "densenet": ModelArchetypeSpec(
+        model_id="densenet",
+        archetype="image_2d",
+        optional_entry_overrides=("in_channels",),
+        notes="DenseNet consumes real BCHW RF feature maps; height and width are task-specific.",
+    ),
+    "alexnet": ModelArchetypeSpec(
+        model_id="alexnet",
+        archetype="image_2d",
+        optional_entry_overrides=("in_channels", "dropout"),
+        notes="AlexNet consumes real BCHW RF feature maps with adaptive spatial pooling.",
+    ),
+    "swin": ModelArchetypeSpec(
+        model_id="swin",
+        archetype="image_2d",
+        optional_entry_overrides=(
+            "in_channels",
+            "embed_dim",
+            "patch_size",
+            "depth",
+            "num_heads",
+            "dropout",
+        ),
+        notes="Swin consumes real BCHW maps, partitions spatial patches, and pools tokens.",
+    ),
+    "slnet": ModelArchetypeSpec(
+        model_id="slnet",
+        archetype="image_2d",
+        optional_entry_overrides=("in_channels", "hidden_dim", "dropout"),
+        notes="SLNet consumes real BCHW RF maps through spatial-local convolutional stages.",
+    ),
+    "rf_crate": ModelArchetypeSpec(
+        model_id="rf_crate",
+        archetype="image_2d",
+        dtype_kind="complex",
+        requires_image_size=True,
+        supports_structured_output=True,
+        optional_entry_overrides=(
+            "in_channels",
+            "image_size",
+            "patch_size",
+            "target_schema",
+            "ssr",
+            "ssr_lambda",
+            "num_subspace",
+            "feature_dim",
+            "relu_type",
+            "feedforward",
+            "patch_embedding_method",
+            "mlp_head_type",
+            "output_type",
+        ),
+        notes="RF-CRATE consumes complex BCHW feature maps with fixed channel and spatial size.",
+    ),
+    # Channel-first 1D convolution (BCL) architectures
+    "resnet1d": ModelArchetypeSpec(
+        model_id="resnet1d",
+        archetype="conv1d_bcl",
+        supports_structured_output=True,
+        optional_entry_overrides=("in_channels", "target_schema"),
+        notes="ResNet1D consumes real BCL (channel, time) sequences with global temporal pooling.",
+    ),
+    # Time-major sequence (BTF) architectures
+    "cnn1d": ModelArchetypeSpec(
+        model_id="cnn1d",
+        archetype="sequence_btf",
+        sequence_shape_mode="feature_only",
+        optional_entry_overrides=(
+            "in_channels",
+            "hidden_dim",
+            "num_layers",
+            "kernel_size",
+            "dropout",
+        ),
+        notes="SimpleCNN1D consumes real BTF trajectories with adaptive temporal pooling.",
+    ),
+    "lstm": ModelArchetypeSpec(
+        model_id="lstm",
+        archetype="sequence_btf",
+        sequence_shape_mode="shape_or_feature",
+        optional_entry_overrides=(
+            "input_shape",
+            "in_channels",
+            "hidden_dim",
+            "num_layers",
+            "dropout",
+            "bidirectional",
+        ),
+        notes="LSTM consumes real BTF sequences; time length may remain dynamic via in_channels.",
+    ),
+    "cnn_gru": ModelArchetypeSpec(
+        model_id="cnn_gru",
+        archetype="sequence_btf",
+        sequence_shape_mode="shape_or_feature",
+        optional_entry_overrides=(
+            "input_shape",
+            "in_channels",
+            "hidden_dim",
+            "conv_channels",
+            "kernel_size",
+            "num_layers",
+            "dropout",
+        ),
+        notes="CNN-GRU consumes real BTF sequences through temporal conv and GRU layers.",
+    ),
+    "gaitfi": ModelArchetypeSpec(
+        model_id="gaitfi",
+        archetype="sequence_btf",
+        sequence_shape_mode="shape_or_feature",
+        optional_entry_overrides=(
+            "input_shape",
+            "in_channels",
+            "hidden_dim",
+            "conv_channels",
+            "kernel_size",
+            "num_layers",
+            "dropout",
+        ),
+        notes="GaitFi consumes real BTF sequences through conv-recurrent temporal fusion.",
+    ),
+    "matlab_cnn": ModelArchetypeSpec(
+        model_id="matlab_cnn",
+        archetype="sequence_btf",
+        sequence_shape_mode="shape_or_feature",
+        optional_entry_overrides=("input_shape", "in_channels", "hidden_dim", "dropout"),
+        notes="MATLAB-CNN applies 2D convolutions over real BTF sequence maps.",
+    ),
+    "rfnet": ModelArchetypeSpec(
+        model_id="rfnet",
+        archetype="sequence_btf",
+        sequence_shape_mode="shape_or_feature",
+        supports_structured_output=True,
+        optional_entry_overrides=(
+            "input_shape",
+            "in_channels",
+            "target_schema",
+            "hidden_dim",
+            "dropout",
+            "recurrent_batch_first",
+        ),
+        notes="RFNet fuses time-domain and FFT-magnitude BTF branches with bi-attention and CNN.",
+    ),
+    "stfnet": ModelArchetypeSpec(
+        model_id="stfnet",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        supports_structured_output=True,
+        optional_entry_overrides=(
+            "input_shape",
+            "target_schema",
+            "sensor_num",
+            "feature_dim",
+            "act_domain",
+            "batch_size",
+            "gen_fft_n",
+            "gen_fft_n2",
+        ),
+        notes="STFNet fuses multi-resolution STFT branches over fixed-shape real BTF sequences.",
+    ),
+    "units": ModelArchetypeSpec(
+        model_id="units",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        supports_structured_output=True,
+        optional_entry_overrides=(
+            "input_shape",
+            "target_schema",
+            "layer_num",
+            "window_list",
+            "stride_list",
+            "k_list",
+            "hidden_channel",
+        ),
+        notes="UniTS encodes fixed-shape real BTF sequences with multi-scale Fourier filter banks.",
+    ),
+    "laxcat": ModelArchetypeSpec(
+        model_id="laxcat",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        optional_entry_overrides=("input_shape", "hidden_dim", "kernel_size", "stride"),
+        notes="LAXCAT consumes fixed-shape real BTF trajectories with cross-variable attention.",
+    ),
+    "transformer": ModelArchetypeSpec(
+        model_id="transformer",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        optional_entry_overrides=("input_shape", "hidden_dim", "depth", "num_heads", "dropout"),
+        notes="Transformer consumes fixed-shape real BTF trajectories and pools time tokens.",
+    ),
+    "that": ModelArchetypeSpec(
+        model_id="that",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        optional_entry_overrides=(
+            "input_shape",
+            "hidden_dim",
+            "depth",
+            "num_heads",
+            "conv_channels",
+            "kernel_size",
+            "dropout",
+        ),
+        notes="THAT consumes fixed-shape real BTF trajectories with temporal hybrid attention.",
+    ),
+    "patchtst": ModelArchetypeSpec(
+        model_id="patchtst",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        optional_entry_overrides=(
+            "input_shape",
+            "hidden_dim",
+            "patch_size",
+            "depth",
+            "num_heads",
+            "dropout",
+        ),
+        notes="PatchTST partitions fixed-shape real BTF trajectories into temporal patches.",
+    ),
+    "timesformer1d": ModelArchetypeSpec(
+        model_id="timesformer1d",
+        archetype="sequence_btf",
+        sequence_shape_mode="fixed_shape",
+        optional_entry_overrides=("input_shape", "hidden_dim", "depth", "num_heads", "dropout"),
+        notes="TimeSformer1D applies factorized temporal/feature attention to real BTF sequences.",
+    ),
+    # Generic flat / adaptive-pool MLP
+    "mlp": ModelArchetypeSpec(
+        model_id="mlp",
+        archetype="mlp",
+        optional_entry_overrides=("input_dim", "hidden_dims", "dropout", "adaptive_shape"),
+        notes=(
+            "MLP flattens real feature tensors after optional adaptive pooling; "
+            "when adaptive_shape is provided, axis sizes remain dynamic."
+        ),
+    ),
+}
+
+
+def _resolve_output_contract(
+    spec: ModelArchetypeSpec,
+    entry_overrides: Mapping[str, object],
+) -> tuple[ModelOutputContract, bool]:
+    """Return ``(output_contract, is_task_resolved)`` for ``spec`` and ``entry_overrides``."""
+    _validate_optional_num_classes(entry_overrides)
+    target_schema = normalize_target_schema(entry_overrides, owner=spec.model_id)
+    if target_schema is not None:
+        if not spec.supports_structured_output:
+            raise ValueError(
+                f"Model '{spec.model_id}' only supports classification_logits via num_classes "
+                "and does not accept structured target_schema."
+            )
+        return (
+            ModelOutputContract(
+                kind="structured_dict",
+                required_keys=tuple(target_schema.keys()),
+                notes=(
+                    f"{spec.model_id} emits structured predictions with keys "
+                    f"{tuple(target_schema.keys())}."
+                ),
+            ),
+            True,
+        )
+    has_num_classes = entry_overrides.get("num_classes") is not None
+    return (
+        ModelOutputContract(
+            kind="classification_logits",
+            notes=f"{spec.model_id} emits classification logits shaped (batch, class).",
+        ),
+        has_num_classes,
+    )
+
+
+def _build_boundary_from_archetype(
+    spec: ModelArchetypeSpec,
+    entry_overrides: Mapping[str, object],
+) -> ModelBoundarySpec:
+    output_contract, task_resolved = _resolve_output_contract(spec, entry_overrides)
+    unresolved: list[str] = []
+    if not task_resolved:
+        unresolved.append("num_classes")
+
+    if spec.archetype == "image_2d":
+        fixed_sizes: dict[str, int] = {}
+        in_channels = entry_overrides.get("in_channels")
+        if in_channels is not None:
+            fixed_sizes["channel"] = _validate_positive_int(in_channels, key="in_channels")
+        else:
+            unresolved.append("in_channels")
+
+        if spec.requires_image_size:
+            raw_image_size = entry_overrides.get("image_size")
+            if raw_image_size is not None:
+                image_h, image_w = _normalize_optional_int_tuple(
+                    raw_image_size, key="image_size", expected_len=2
+                ) or (0, 0)
+                fixed_sizes["height"] = _validate_positive_int(image_h, key="image_size[0]")
+                fixed_sizes["width"] = _validate_positive_int(image_w, key="image_size[1]")
+            else:
+                unresolved.append("image_size")
+
+        is_complex = spec.dtype_kind == "complex"
+        input_contract = ModelInputContract(
             axes=("channel", "height", "width"),
-            dtype_kind="real",
+            dtype_kind=spec.dtype_kind,
             fixed_sizes=fixed_sizes,
             layout="BCHW",
             channel_semantics=(
-                "Feature-map channels are stacked along the channel axis after "
-                "an explicit model-boundary bridge."
+                "Complex RF feature-map channels aligned via AutoAlign."
+                if is_complex
+                else (
+                    "Real-valued RF feature-map channels stacked along the channel axis "
+                    "via AutoAlign."
+                )
             ),
             canonicalization_assumption=(
-                "Input must already be converted into a real-valued "
-                "channel-first representation before model entry."
+                "Input must preserve complex dtype in channel-first BCHW layout at model entry."
+                if is_complex
+                else "Input must be a real-valued channel-first BCHW tensor at model entry."
             ),
-            notes="Height and width remain task-specific; only the channel count is fixed when known.",
-        ),
-        output_contract=ModelOutputContract(
-            kind="classification_logits",
-            notes="Classification models emit logits shaped (batch, class).",
-        ),
-        required_entry_overrides=("num_classes",),
-        optional_entry_overrides=("in_channels",),
-        unresolved_entry_overrides=(
-            ()
-            if entry_overrides.get("in_channels") is not None
-            else ("in_channels",)
-        ),
-    )
+            notes=spec.notes,
+        )
+        required = ("num_classes",) if not spec.supports_structured_output else ()
+        return ModelBoundarySpec(
+            model_id=spec.model_id,
+            input_contract=input_contract,
+            output_contract=output_contract,
+            required_entry_overrides=required,
+            optional_entry_overrides=spec.optional_entry_overrides,
+            unresolved_entry_overrides=tuple(unresolved),
+        )
 
+    if spec.archetype == "conv1d_bcl":
+        fixed_sizes = {}
+        in_channels = entry_overrides.get("in_channels")
+        if in_channels is not None:
+            fixed_sizes["channel"] = _validate_positive_int(in_channels, key="in_channels")
+        else:
+            unresolved.append("in_channels")
+        input_contract = ModelInputContract(
+            axes=("channel", "time"),
+            dtype_kind=spec.dtype_kind,
+            fixed_sizes=fixed_sizes,
+            layout="BCL",
+            channel_semantics="Channel-first 1D sequence features stacked along the channel axis.",
+            canonicalization_assumption=(
+                "Input must be a real-valued channel-first (channel, time) tensor at model entry."
+            ),
+            notes=spec.notes,
+        )
+        return ModelBoundarySpec(
+            model_id=spec.model_id,
+            input_contract=input_contract,
+            output_contract=output_contract,
+            required_entry_overrides=(),
+            optional_entry_overrides=spec.optional_entry_overrides,
+            unresolved_entry_overrides=tuple(unresolved),
+        )
 
-def _build_rfnet_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundarySpec:
-    fixed_sizes: dict[str, int] = {}
-    input_shape = entry_overrides.get("input_shape")
-    if input_shape is not None:
-        time_steps, feature_dim = _normalize_optional_int_tuple(
-            input_shape,
-            key="input_shape",
-            expected_len=2,
-        ) or (0, 0)
-        fixed_sizes = {"time": int(time_steps), "feature": int(feature_dim)}
-    return ModelBoundarySpec(
-        model_id="rfnet",
-        input_contract=ModelInputContract(
+    if spec.archetype == "sequence_btf":
+        fixed_sizes = {}
+        raw_input_shape = entry_overrides.get("input_shape")
+        raw_in_channels = entry_overrides.get("in_channels")
+        if spec.sequence_shape_mode == "feature_only":
+            if raw_in_channels is not None:
+                fixed_sizes["feature"] = _validate_positive_int(raw_in_channels, key="in_channels")
+            else:
+                unresolved.append("in_channels")
+        elif spec.sequence_shape_mode == "shape_or_feature":
+            if raw_input_shape is not None:
+                time_steps, feature_dim = _normalize_optional_int_tuple(
+                    raw_input_shape, key="input_shape", expected_len=2
+                ) or (0, 0)
+                time_steps = _validate_positive_int(time_steps, key="input_shape[0]")
+                feature_dim = _validate_positive_int(feature_dim, key="input_shape[1]")
+                if raw_in_channels is not None and _dimension_int(raw_in_channels) != feature_dim:
+                    raise ValueError(
+                        f"{spec.model_id} conflicting input_shape={raw_input_shape} "
+                        f"and in_channels={raw_in_channels}"
+                    )
+                fixed_sizes = {"time": time_steps, "feature": feature_dim}
+            elif raw_in_channels is not None:
+                fixed_sizes = {
+                    "feature": _validate_positive_int(raw_in_channels, key="in_channels")
+                }
+            else:
+                unresolved.append("input_shape")
+        else:
+            if raw_input_shape is not None:
+                time_steps, feature_dim = _normalize_optional_int_tuple(
+                    raw_input_shape, key="input_shape", expected_len=2
+                ) or (0, 0)
+                fixed_sizes = {
+                    "time": _validate_positive_int(time_steps, key="input_shape[0]"),
+                    "feature": _validate_positive_int(feature_dim, key="input_shape[1]"),
+                }
+            else:
+                unresolved.append("input_shape")
+
+        input_contract = ModelInputContract(
             axes=("time", "feature"),
-            dtype_kind="real",
+            dtype_kind=spec.dtype_kind,
             fixed_sizes=fixed_sizes,
             layout="BTF",
-            channel_semantics="Sequence-style feature tensors arranged as time-major trajectories.",
+            channel_semantics="Time-major sequence features aligned via AutoAlign.",
             canonicalization_assumption=(
-                "RFNet expects a real-valued (time, feature) tensor at model entry; "
-                "time-frequency fusion happens inside the model."
+                "Input must be a real-valued (time, feature) tensor at model entry."
             ),
-            notes="Time and feature sizes become fixed once input_shape is resolved.",
-        ),
-        output_contract=ModelOutputContract(
-            kind="classification_logits",
-            notes="RFNet emits per-class logits after time-frequency fusion.",
-        ),
-        required_entry_overrides=("num_classes",),
-        optional_entry_overrides=("input_shape", "hidden_dim", "dropout"),
-        unresolved_entry_overrides=(
-            ()
-            if entry_overrides.get("input_shape") is not None
-            else ("input_shape",)
-        ),
+            notes=spec.notes,
+        )
+        required = ("num_classes",) if not spec.supports_structured_output else ()
+        return ModelBoundarySpec(
+            model_id=spec.model_id,
+            input_contract=input_contract,
+            output_contract=output_contract,
+            required_entry_overrides=required,
+            optional_entry_overrides=spec.optional_entry_overrides,
+            unresolved_entry_overrides=tuple(unresolved),
+        )
+
+    # archetype == "mlp"
+    raw_adaptive = entry_overrides.get("adaptive_shape")
+    adaptive_shape = (
+        None
+        if raw_adaptive is None
+        else _normalize_optional_int_tuple(raw_adaptive, key="adaptive_shape")
     )
-
-
-def _build_mlp_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundarySpec:
-    adaptive_shape = entry_overrides.get("adaptive_shape")
-    if adaptive_shape is not None:
-        adaptive_shape = _normalize_optional_int_tuple(adaptive_shape, key="adaptive_shape")
     input_dim = entry_overrides.get("input_dim")
-    fixed_sizes: dict[str, int] = {}
-    if adaptive_shape is None and input_dim is not None:
-        fixed_sizes["feature"] = int(input_dim)
+    fixed_sizes = {}
     if adaptive_shape is None:
-        axes = ("feature",)
-    else:
-        axes = tuple(f"feature_dim_{index + 1}" for index in range(len(adaptive_shape)))
+        if input_dim is not None:
+            fixed_sizes["feature"] = _validate_positive_int(input_dim, key="input_dim")
+        else:
+            unresolved.append("input_dim")
+    axes: tuple[str, ...] = (
+        ("feature",)
+        if adaptive_shape is None
+        else tuple(f"feature_dim_{index + 1}" for index in range(len(adaptive_shape)))
+    )
     return ModelBoundarySpec(
-        model_id="mlp",
+        model_id=spec.model_id,
         input_contract=ModelInputContract(
             axes=axes,
             dtype_kind="real",
@@ -142,116 +553,19 @@ def _build_mlp_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundaryS
                 "Generic real-valued feature tensors flattened after optional adaptive pooling."
             ),
             canonicalization_assumption=(
-                "Input should already be a real-valued tensor representation suitable for "
-                "direct flattening at model entry."
+                "Input must be a real-valued tensor ready for direct flattening at model entry."
             ),
-            notes=(
-                "When adaptive_shape is provided, the contract fixes feature rank but leaves "
-                "per-axis sizes dynamic because pooling canonicalizes them inside the model."
-            ),
+            notes=spec.notes,
         ),
-        output_contract=ModelOutputContract(
-            kind="classification_logits",
-            notes="MLPClassifier emits per-class logits after flattening pooled features.",
-        ),
+        output_contract=output_contract,
         required_entry_overrides=("num_classes",),
-        optional_entry_overrides=("input_dim", "hidden_dims", "dropout", "adaptive_shape"),
+        optional_entry_overrides=spec.optional_entry_overrides,
+        unresolved_entry_overrides=tuple(unresolved),
     )
-
-
-def _build_cnn1d_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundarySpec:
-    fixed_sizes: dict[str, int] = {}
-    if entry_overrides.get("in_channels") is not None:
-        fixed_sizes["feature"] = int(entry_overrides["in_channels"])
-    return ModelBoundarySpec(
-        model_id="cnn1d",
-        input_contract=ModelInputContract(
-            axes=("time", "feature"),
-            dtype_kind="real",
-            fixed_sizes=fixed_sizes,
-            layout="BTF",
-            channel_semantics="Feature axis for one canonicalized per-step vector.",
-            canonicalization_assumption=(
-                "Sequence models must receive real-valued features laid out as "
-                "(time, feature) before batch stacking."
-            ),
-            notes=(
-                "SimpleCNN1D consumes sequence-style feature representations and "
-                "internally transposes to Conv1d layout."
-            ),
-        ),
-        output_contract=ModelOutputContract(
-            kind="classification_logits",
-            notes="SimpleCNN1D emits per-class logits.",
-        ),
-        required_entry_overrides=("num_classes",),
-        optional_entry_overrides=("in_channels", "hidden_dim", "num_layers", "kernel_size", "dropout"),
-        unresolved_entry_overrides=(
-            ()
-            if entry_overrides.get("in_channels") is not None
-            else ("in_channels",)
-        ),
-    )
-
-
-def _build_resnet18_pose_boundary(entry_overrides: Mapping[str, object]) -> ModelBoundarySpec:
-    fixed_sizes: dict[str, int] = {}
-    if entry_overrides.get("in_channels") is not None:
-        fixed_sizes["channel"] = int(entry_overrides["in_channels"])
-    predict_bbox = entry_overrides.get("predict_bbox")
-    if predict_bbox is None:
-        required_keys: tuple[str, ...] = ()
-    else:
-        required_keys = ("joints", "bbox") if bool(predict_bbox) else ("joints",)
-    unresolved_entry_overrides = tuple(
-        key
-        for key in ("in_channels", "num_joints", "joint_dims", "predict_bbox")
-        if entry_overrides.get(key) is None
-    )
-    return ModelBoundarySpec(
-        model_id="resnet18_pose",
-        input_contract=ModelInputContract(
-            axes=("channel", "height", "width"),
-            dtype_kind="real",
-            fixed_sizes=fixed_sizes,
-            layout="BCHW",
-            channel_semantics=(
-                "Feature-map channels are stacked along the channel axis before structured "
-                "prediction; target structure remains outside the input tensor."
-            ),
-            canonicalization_assumption=(
-                "The pose model expects a real-valued, channel-first feature map "
-                "representation before model entry."
-            ),
-            notes=(
-                "Pose targets are schema-defined structured dictionaries. "
-                "Output keys are finalized once the caller provides the target schema."
-            ),
-        ),
-        output_contract=ModelOutputContract(
-            kind="structured_dict",
-            required_keys=required_keys,
-            notes="Pose models emit structured prediction dictionaries keyed by target name.",
-        ),
-        required_entry_overrides=("num_joints", "joint_dims", "predict_bbox"),
-        optional_entry_overrides=("in_channels",),
-        unresolved_entry_overrides=unresolved_entry_overrides,
-    )
-
-
-BoundaryBuilder = Callable[[Mapping[str, object]], ModelBoundarySpec]
-
-BOUNDARY_BUILDERS: dict[str, BoundaryBuilder] = {
-    "cnn1d": _build_cnn1d_boundary,
-    "mlp": _build_mlp_boundary,
-    "resnet18": _build_resnet18_boundary,
-    "resnet18_pose": _build_resnet18_pose_boundary,
-    "rfnet": _build_rfnet_boundary,
-}
 
 
 class BaseContractModel(nn.Module):
-    """Base class for custom models that own explicit contracts at initialization time."""
+    """Base PyTorch module with explicit input and output contract metadata."""
 
     def __init__(
         self,
@@ -275,16 +589,20 @@ class BaseContractModel(nn.Module):
 
     @property
     def input_contract(self) -> ModelInputContract:
+        """Return the input contract stored on this module."""
         return self._input_contract
 
     @property
     def output_contract(self) -> ModelOutputContract:
+        """Return the output contract stored on this module."""
         return self._output_contract
 
     def get_input_contract(self) -> ModelInputContract:
+        """Return this module's unbatched axes, dtype kind, and fixed input sizes."""
         return self._input_contract
 
     def get_output_contract(self) -> ModelOutputContract:
+        """Return this module's prediction kind and required structured keys."""
         return self._output_contract
 
 
@@ -323,9 +641,11 @@ class BoundaryBackedModel(BaseContractModel):
 
     @property
     def boundary_spec(self) -> ModelBoundarySpec:
+        """Return the resolved model boundary captured during construction."""
         return self._boundary_spec
 
     def boundary_entry_overrides(self) -> Mapping[str, object]:
+        """Return a copy of the normalized boundary constructor overrides."""
         return dict(self._boundary_entry_overrides)
 
 
@@ -347,13 +667,13 @@ def _resolve_model_boundary(
     )
     registration = _get_model_registration(model_id)
     try:
-        builder = BOUNDARY_BUILDERS[registration.boundary_id]
+        spec = MODEL_ARCHETYPE_SPECS[registration.boundary_id]
     except KeyError as exc:
         raise ValueError(
             f"Model '{registration.model_id}' declares unknown boundary_id "
             f"'{registration.boundary_id}'."
         ) from exc
-    return normalized, builder(normalized)
+    return normalized, _build_boundary_from_archetype(spec, normalized)
 
 
 def describe_model_boundary(
@@ -362,6 +682,7 @@ def describe_model_boundary(
     entry_overrides: Mapping[str, object] | None = None,
     **kwargs: object,
 ) -> ModelBoundarySpec:
+    """Resolve model input and output contracts without constructing network parameters."""
     _, boundary = _resolve_model_boundary(
         model_id,
         entry_overrides=entry_overrides,
@@ -370,97 +691,8 @@ def describe_model_boundary(
     return boundary
 
 
-def can_materialize_model(
-    model_id: str,
-    *,
-    entry_overrides: Mapping[str, object] | None = None,
-    **kwargs: object,
-) -> bool:
-    boundary = describe_model_boundary(
-        model_id,
-        entry_overrides=entry_overrides,
-        **kwargs,
-    )
-    return not boundary.unresolved_entry_overrides
-
-
-def resolve_materialized_entry_overrides(
-    model_id: str,
-    *,
-    entry_overrides: Mapping[str, object] | None = None,
-    **kwargs: object,
-) -> dict[str, object]:
-    normalized, boundary = _resolve_model_boundary(
-        model_id,
-        entry_overrides=entry_overrides,
-        **kwargs,
-    )
-    if boundary.unresolved_entry_overrides:
-        missing_keys = ", ".join(boundary.unresolved_entry_overrides)
-        raise ValueError(
-            f"Cannot materialize model '{boundary.model_id}' without entry overrides: {missing_keys}"
-        )
-    return normalized
-
-
-def infer_entry_overrides_from_sample(
-    model_id: str,
-    sample_tensor: torch.Tensor | None,
-    *,
-    entry_overrides: Mapping[str, object] | None = None,
-    num_classes: int | None = None,
-) -> dict[str, object]:
-    from octosense.models.registry import _get_model_registration, _normalize_entry_overrides
-
-    resolved = _normalize_entry_overrides(model_id, entry_overrides=entry_overrides)
-    normalized_model_id = _get_model_registration(model_id).model_id
-
-    if num_classes is not None and "num_classes" not in resolved:
-        resolved["num_classes"] = int(num_classes)
-
-    if sample_tensor is None:
-        return _normalize_entry_overrides(normalized_model_id, entry_overrides=resolved)
-
-    if normalized_model_id == "resnet18":
-        if sample_tensor.ndim != 3:
-            raise ValueError(
-                f"resnet18 expects one sample shaped (channel, height, width), got {tuple(sample_tensor.shape)}"
-            )
-        resolved.setdefault("in_channels", int(sample_tensor.shape[0]))
-    elif normalized_model_id == "rfnet":
-        if sample_tensor.ndim != 2:
-            raise ValueError(
-                f"rfnet expects one sample shaped (time, feature), got {tuple(sample_tensor.shape)}"
-            )
-        resolved.setdefault(
-            "input_shape",
-            (int(sample_tensor.shape[0]), int(sample_tensor.shape[1])),
-        )
-    elif normalized_model_id == "mlp":
-        if sample_tensor.ndim < 1:
-            raise ValueError(
-                f"mlp expects one unbatched sample with at least one feature axis, got {tuple(sample_tensor.shape)}"
-            )
-        if "input_dim" not in resolved and "adaptive_shape" not in resolved:
-            resolved["adaptive_shape"] = tuple(int(dim) for dim in sample_tensor.shape)
-    elif normalized_model_id == "cnn1d":
-        if sample_tensor.ndim != 2:
-            raise ValueError(
-                f"cnn1d expects one sample shaped (time, feature), got {tuple(sample_tensor.shape)}"
-            )
-        resolved.setdefault("in_channels", int(sample_tensor.shape[-1]))
-    elif normalized_model_id == "resnet18_pose":
-        if sample_tensor.ndim != 3:
-            raise ValueError(
-                "resnet18_pose expects one sample shaped (channel, height, width), "
-                f"got {tuple(sample_tensor.shape)}"
-            )
-        resolved.setdefault("in_channels", int(sample_tensor.shape[0]))
-
-    return _normalize_entry_overrides(normalized_model_id, entry_overrides=resolved)
-
-
 def get_model_input_contract(model: torch.nn.Module | object) -> ModelInputContract:
+    """Read and type-check the model's explicit input-contract provider."""
     provider = getattr(model, "get_input_contract", None)
     if callable(provider):
         contract = provider()
@@ -476,6 +708,7 @@ def get_model_input_contract(model: torch.nn.Module | object) -> ModelInputContr
 
 
 def get_model_output_contract(model: torch.nn.Module | object) -> ModelOutputContract:
+    """Read and type-check the model's explicit output-contract provider."""
     provider = getattr(model, "get_output_contract", None)
     if callable(provider):
         contract = provider()
@@ -496,6 +729,7 @@ def validate_model_input(
     *,
     batched: bool = False,
 ) -> None:
+    """Check tensor rank, real or complex dtype kind, and declared fixed axis sizes."""
     expected_axes = contract.batched_axes if batched else contract.axes
     if tensor.ndim != len(expected_axes):
         raise DimensionError(
@@ -538,6 +772,7 @@ def validate_model_entry(
     model: torch.nn.Module | object,
     sample_tensor: torch.Tensor,
 ) -> ModelInputContract:
+    """Validate one unbatched sample and its singleton-batch shape against the model contract."""
     contract = get_model_input_contract(model)
     validate_model_input(sample_tensor, contract, batched=False)
     validate_model_input(sample_tensor.unsqueeze(0), contract, batched=True)
@@ -551,6 +786,7 @@ def validate_model_output(
     batch_size: int | None = None,
     target_schema: Mapping[str, object] | None = None,
 ) -> ModelOutputContract:
+    """Validate classification logits or required structured predictions against their contract."""
     contract = get_model_output_contract(model)
     if contract.kind == "classification_logits":
         if not torch.is_tensor(outputs):
@@ -564,7 +800,8 @@ def validate_model_output(
             )
         if batch_size is not None and int(outputs.shape[0]) != int(batch_size):
             raise DimensionError(
-                f"Classification outputs batch mismatch: expected {batch_size}, got {int(outputs.shape[0])}"
+                "Classification outputs batch mismatch: "
+                f"expected {batch_size}, got {int(outputs.shape[0])}"
             )
         return contract
 
@@ -576,7 +813,8 @@ def validate_model_output(
     for key in contract.required_keys:
         if key not in outputs:
             raise KeyError(
-                f"Structured-output model {model.__class__.__name__} is missing required key '{key}'"
+                f"Structured-output model {model.__class__.__name__} is missing "
+                f"required key '{key}'"
             )
     if batch_size is not None:
         for key in contract.required_keys:
@@ -603,7 +841,9 @@ def validate_model_output(
     return contract
 
 
-def _normalize_output_shapes(target_schema: Mapping[str, object] | None) -> dict[str, tuple[int, ...]]:
+def _normalize_output_shapes(
+    target_schema: Mapping[str, object] | None,
+) -> dict[str, tuple[int, ...]]:
     if target_schema is None:
         return {}
     if not isinstance(target_schema, Mapping):
@@ -638,3 +878,20 @@ def _normalize_output_shape(shape: object) -> tuple[int, ...] | None:
             continue
         return None
     return tuple(normalized) if normalized else None
+
+
+__all__ = [
+    "BaseContractModel",
+    "BoundaryBackedModel",
+    "MODEL_ARCHETYPE_SPECS",
+    "ModelArchetypeSpec",
+    "ModelBoundarySpec",
+    "_resolve_model_boundary",
+    "_validate_positive_int",
+    "describe_model_boundary",
+    "get_model_input_contract",
+    "get_model_output_contract",
+    "validate_model_entry",
+    "validate_model_input",
+    "validate_model_output",
+]

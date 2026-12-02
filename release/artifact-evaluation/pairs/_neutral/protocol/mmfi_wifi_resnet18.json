@@ -1,0 +1,62 @@
+{
+  "pair_key": "mmfi_wifi_resnet18",
+  "dataset": "mmfi",
+  "modality": "wifi",
+  "task_kind": "classification",
+  "split": {
+    "name": "protocol3_cross_subject",
+    "variant": "full",
+    "representation": "csi_amplitude",
+    "scheme": "cross_subject",
+    "task": "action27",
+    "task_id": "classification/activity",
+    "seed": 41,
+    "group_field": "subject_id",
+    "splits": ["train", "val"],
+    "val_subjects": ["S05", "S10", "S15", "S20", "S25", "S30", "S35", "S40"],
+    "num_classes": 27
+  },
+  "seed": 41,
+  "epochs": 100,
+  "batch_size": 32,
+  "optimizer": "Adam",
+  "lr": 0.001,
+  "weight_decay": 0.0,
+  "optimizer_params": {},
+  "scheduler": null,
+  "scheduler_params": {},
+  "loss": "cross_entropy",
+  "loss_params": {},
+  "early_stopping": null,
+  "checkpoint": "final",
+  "drop_last": false,
+  "primary_metric": "accuracy",
+  "primary_metric_split": "val",
+  "input_shape": [3, 114, 10],
+  "with_model": {
+    "id": "resnet18",
+    "overrides": {
+      "in_channels": 3,
+      "num_classes": 27
+    }
+  },
+  "reference_model": {
+    "module": "resnet18",
+    "factory": "build_resnet18",
+    "kwargs": {
+      "in_channels": 3,
+      "num_classes": 27
+    }
+  },
+  "state_dict_prefix": "model.",
+  "paper": {
+    "first_batch_wo": 0.33,
+    "first_batch_w": 0.32,
+    "epoch_wo": 191.28,
+    "epoch_w": 247.02,
+    "mem_wo": 0.30,
+    "mem_w": 0.30,
+    "lloc_wo": 118,
+    "lloc_w": 11
+  }
+}

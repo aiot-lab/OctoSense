@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
+import torch
+
 from octosense.core.contracts import AxisContract
 from octosense.core.contracts.model import ModelInputContract
 from octosense.core.errors import DimensionError
+from octosense.io.semantics.metadata import SignalMetadata
 from octosense.io.semantics.schema import AxisMetadata, AxisSchema
 from octosense.io.tensor import RadioTensor
 
@@ -21,8 +24,7 @@ def resolve_model_input_contract(model_or_contract: object) -> ModelInputContrac
     provider = getattr(model_or_contract, "get_input_contract", None)
     if not callable(provider):
         raise TypeError(
-            "AutoAlign expects a ModelInputContract or an object implementing "
-            "get_input_contract()."
+            "AutoAlign expects a ModelInputContract or an object implementing get_input_contract()."
         )
     contract = provider()
     if not isinstance(contract, ModelInputContract):
@@ -42,13 +44,11 @@ def schema_from_model_input_contract(
 
     metadata = dict(axis_metadata or {})
     for axis_name in contract.axes:
-        metadata.setdefault(
-            axis_name,
-            AxisMetadata(
+        if axis_name not in metadata:
+            metadata[axis_name] = AxisMetadata(
                 name=axis_name,
                 description=f"Model-entry axis '{axis_name}'",
-            ),
-        )
+            )
     return AxisSchema(axes=contract.axes, axis_metadata=metadata)
 
 
@@ -64,7 +64,7 @@ def validate_aligned_sample(
             "AutoAlign produced axes that do not match the model input contract.\n"
             f"Expected axes: {contract.axes}\n"
             f"Got axes: {actual_axes}\n"
-            "Fix: update axis inference or pass an explicit axis_map to AutoAlign."
+            "Fix: pass an explicit axis_map to AutoAlign."
         )
 
     tensor = sample.as_tensor()
@@ -99,8 +99,8 @@ def validate_aligned_sample(
 def validate_axis_contract_input(
     contract: AxisContract,
     schema: AxisSchema,
-    tensor=None,
-    metadata: object | None = None,
+    tensor: torch.Tensor | None = None,
+    metadata: SignalMetadata | None = None,
 ) -> None:
     """Run transform-owned runtime validation against an ``AxisContract``."""
 
@@ -148,8 +148,10 @@ def validate_axis_contract_input(
 
             if req.layer == "physical":
                 value = getattr(metadata, req.field_name, None)
-                if value is None or value == 0.0 or (
-                    isinstance(value, float) and math.isnan(value)
+                if (
+                    value is None
+                    or value == 0.0
+                    or (isinstance(value, float) and math.isnan(value))
                 ):
                     raise DimensionError(
                         f"Transform requires metadata field: {req.field_name}\n"
@@ -217,11 +219,14 @@ def compute_axis_contract_output_schema(
 
     if contract.output_axes:
         for req_ax, out_ax in zip(contract.required_axes, contract.output_axes, strict=True):
-            if req_ax in new_axes:
+            if input_schema.has_axis(req_ax):
+                req_ax = input_schema.resolve_axis_name(req_ax)
                 idx = new_axes.index(req_ax)
                 new_axes[idx] = out_ax
 
     for ax in contract.remove_axes:
+        if input_schema.has_axis(ax):
+            ax = input_schema.resolve_axis_name(ax)
         if ax in new_axes:
             new_axes.remove(ax)
 
@@ -233,22 +238,8 @@ def compute_axis_contract_output_schema(
     return AxisSchema(axes=tuple(new_axes), axis_metadata=new_metadata)
 
 
-def infer_contract_family(contract: ModelInputContract) -> str:
-    """Classify the contract into a transform-owned alignment family."""
-
-    axes = tuple(contract.axes)
-    if axes == ("channel", "height", "width"):
-        return "image"
-    if axes == ("time", "feature"):
-        return "sequence"
-    if len(axes) == 1:
-        return "vector"
-    return "generic"
-
-
 __all__ = [
     "compute_axis_contract_output_schema",
-    "infer_contract_family",
     "resolve_model_input_contract",
     "schema_from_model_input_contract",
     "validate_axis_contract_input",

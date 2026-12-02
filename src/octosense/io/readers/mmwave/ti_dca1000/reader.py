@@ -13,14 +13,13 @@ import torch
 
 from octosense.io.codecs.binary import read_int16_array
 from octosense.io.profiles.mmwave import RadarConfig
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import (
-    RadioTensor,
-    SignalMetadata,
+from octosense.io.readers._binding import (
     apply_reader_runtime_contract,
     build_reader_axis_schema,
 )
+from octosense.io.readers._sidecars import load_reader_definition_bundle
 from octosense.io.readers.mmwave.base import BaseRadarReader, ReaderError
+from octosense.io.tensor import RadioTensor, SignalMetadata
 
 _READER_DEFINITION_BUNDLE = load_reader_definition_bundle("mmwave", "ti_dca1000")
 _CONFIG = _READER_DEFINITION_BUNDLE.config
@@ -39,17 +38,22 @@ class TI_DCA1000Reader(BaseRadarReader):
 
     With TDM-MIMO the chirps in the binary file are ordered as:
         ``[chirp0_tx0, chirp0_tx1, ..., chirp0_txM, chirp1_tx0, ...]``
+
     The reader reorganises them into a virtual antenna dimension.
 
-    Output:
+    Shape:
         RadioTensor shape ``(frame, chirp, adc, ant)`` where ``ant = num_tx * num_rx``.
 
-    Example::
+    Examples:
 
+        Read a DCA1000 capture with the configuration used during acquisition:
+
+        >>> from octosense.io.readers.mmwave import TI_DCA1000Reader
+        >>> from octosense.io.profiles.mmwave import RadarConfig
         >>> reader = TI_DCA1000Reader()
         >>> config = RadarConfig.IWR1443()
-        >>> signal = reader.read_file("adc_data.bin", config)
-        >>> print(signal.axis_schema.axes)
+        >>> signal = reader.read("adc_data.bin", config)
+        >>> signal.axis_schema.axes
         ('frame', 'chirp', 'adc', 'ant')
     """
 
@@ -60,7 +64,7 @@ class TI_DCA1000Reader(BaseRadarReader):
 
     # ---- public API ----
 
-    def read_file(
+    def read(
         self,
         file_path: str | Path,
         config: RadarConfig,
@@ -69,8 +73,6 @@ class TI_DCA1000Reader(BaseRadarReader):
         path = Path(file_path)
         if not path.exists():
             raise ReaderError(f"File not found: {path}")
-
-        file_size = path.stat().st_size
 
         # Infer num_frames if needed
         num_frames = config.num_frames
@@ -91,11 +93,13 @@ class TI_DCA1000Reader(BaseRadarReader):
         # Build RadioTensor
         tensor_data = torch.from_numpy(complex_data)  # complex64
         metadata = self._build_metadata(config, num_frames)
-        return RadioTensor.from_reader(
+        tensor = RadioTensor(
             tensor_data,
             build_reader_axis_schema(_READER_DEFINITION_BUNDLE),
             metadata,
         )
+        tensor.validate()
+        return tensor
 
     def validate_format(
         self,
@@ -109,8 +113,7 @@ class TI_DCA1000Reader(BaseRadarReader):
 
         file_size = path.stat().st_size
         samples_per_frame = (
-            config.num_chirps_per_frame * config.num_tx *
-            config.num_rx * config.num_adc_samples
+            config.num_chirps_per_frame * config.num_tx * config.num_rx * config.num_adc_samples
         )
         frame_bytes = samples_per_frame * 4  # 2 int16 per IQ pair = 4 bytes
 
@@ -152,8 +155,7 @@ class TI_DCA1000Reader(BaseRadarReader):
         path = Path(file_path)
         file_size = path.stat().st_size
         samples_per_frame = (
-            config.num_chirps_per_frame * config.num_tx *
-            config.num_rx * config.num_adc_samples
+            config.num_chirps_per_frame * config.num_tx * config.num_rx * config.num_adc_samples
         )
         frame_bytes = samples_per_frame * 4
 
@@ -170,9 +172,7 @@ class TI_DCA1000Reader(BaseRadarReader):
 
     # ---- internal helpers ----
 
-    def _parse_raw(
-        self, raw: np.ndarray, config: RadarConfig, num_frames: int
-    ) -> np.ndarray:
+    def _parse_raw(self, raw: np.ndarray, config: RadarConfig, num_frames: int) -> np.ndarray:
         """Parse raw int16 array into complex64 shaped (frame, chirp, adc, ant).
 
         DCA1000 channel-interleaved format:
@@ -194,19 +194,15 @@ class TI_DCA1000Reader(BaseRadarReader):
         # [I_rx0, I_rx1, ..., I_rxN, Q_rx0, Q_rx1, ..., Q_rxN]
         # Shape to (..., iq, rx) then form complex I + jQ.
         raw_arr = raw_arr.reshape(total_raw_chirps, num_adc, 2, num_rx)
-        complex_data = raw_arr[:, :, 0, :] + 1j * \
-            raw_arr[:, :, 1, :]  # (raw_chirps, adc, rx)
+        complex_data = raw_arr[:, :, 0, :] + 1j * raw_arr[:, :, 1, :]  # (raw_chirps, adc, rx)
 
         # Reshape with TDM-MIMO: group by frame, then by chirp loops
         # Raw order: frame0[chirp0_tx0, chirp0_tx1, ..., chirp0_txM, chirp1_tx0, ...]
-        complex_data = complex_data.reshape(
-            num_frames, num_chirps, num_tx, num_adc, num_rx)
+        complex_data = complex_data.reshape(num_frames, num_chirps, num_tx, num_adc, num_rx)
 
         # Merge TX and RX into virtual antenna dimension: (frame, chirp, adc, num_tx*num_rx)
-        complex_data = complex_data.transpose(
-            0, 1, 3, 2, 4)  # (frame, chirp, adc, tx, rx)
-        complex_data = complex_data.reshape(
-            num_frames, num_chirps, num_adc, num_tx * num_rx)
+        complex_data = complex_data.transpose(0, 1, 3, 2, 4)  # (frame, chirp, adc, tx, rx)
+        complex_data = complex_data.reshape(num_frames, num_chirps, num_adc, num_tx * num_rx)
 
         return complex_data.astype(np.complex64)
 

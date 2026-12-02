@@ -113,3 +113,19 @@ fields:
     status: exact
     source_namespace: vendor.atheros
     description: Raw Atheros CSI matrix before tensorization.
+extensions:
+  fields:
+    vendor.atheros.field.timestamp_raw:
+      code: ATH_TIMESTAMP_RAW
+      preferred_name: atheros_timestamp_raw
+      category: timing_metadata
+      unit: tick
+      status: vendor_extension
+      source_namespace: vendor.atheros
+      description: Raw Atheros packet timestamp counter before conversion into canonical seconds.
+    octo.wifi.field.error_info:
+      code: ERROR_INFO
+      preferred_name: error_info
+      category: device_status
+      status: stable
+      description: Reader-specific error or status bits attached to one capture.

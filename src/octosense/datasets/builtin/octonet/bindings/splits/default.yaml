@@ -1,8 +1,0 @@
-name: default
-strategy: sorted_group_partition
-group_field: subject_id
-partitions:
-  - split: train
-    ratio: 0.7
-  - split: val
-    ratio: 0.3

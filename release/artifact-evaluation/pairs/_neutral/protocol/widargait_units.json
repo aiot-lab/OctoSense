@@ -1,0 +1,89 @@
+{
+  "pair_key": "widargait_units",
+  "dataset": "widargait",
+  "modality": "wifi",
+  "task_kind": "classification",
+  "split": {
+    "name": "widargait_60_10_30",
+    "variant": "full",
+    "representation": "raw_csi",
+    "scheme": "random",
+    "task": "gait-identification",
+    "task_id": "gait/identification",
+    "seed": 41,
+    "ratios": [
+      0.6,
+      0.1,
+      0.3
+    ],
+    "num_classes": 11
+  },
+  "seed": 41,
+  "epochs": 100,
+  "batch_size": 32,
+  "optimizer": "AdamW",
+  "lr": 0.001,
+  "weight_decay": 0.004,
+  "optimizer_params": {
+    "betas": [
+      0.9,
+      0.99
+    ]
+  },
+  "scheduler": "warmup_cosine",
+  "scheduler_params": {
+    "warmup_epochs": 10,
+    "total_epochs": 100,
+    "step": "per_epoch",
+    "cosine_horizon": "total"
+  },
+  "loss": "cross_entropy",
+  "loss_params": {
+    "label_smoothing": 0.1
+  },
+  "early_stopping": {
+    "monitor": "val_loss",
+    "mode": "min",
+    "patience": 10
+  },
+  "checkpoint": "best",
+  "drop_last": true,
+  "primary_metric": "accuracy",
+  "primary_metric_split": "test",
+  "input_shape": [
+    3000,
+    180
+  ],
+  "with_model": {
+    "id": "units",
+    "overrides": {
+      "input_shape": [
+        3000,
+        180
+      ],
+      "num_classes": 11
+    }
+  },
+  "reference_model": {
+    "module": "rfcrate_units",
+    "factory": "build_units_classifier",
+    "kwargs": {
+      "input_shape": [
+        3000,
+        180
+      ],
+      "num_classes": 11
+    }
+  },
+  "state_dict_prefix": "",
+  "paper": {
+    "first_batch_wo": 4.86,
+    "first_batch_w": 5.57,
+    "epoch_wo": 1241.17,
+    "epoch_w": 1236.96,
+    "mem_wo": 8.35,
+    "mem_w": 8.35,
+    "lloc_wo": 115,
+    "lloc_w": 12
+  }
+}

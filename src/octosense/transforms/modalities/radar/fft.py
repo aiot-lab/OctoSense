@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from octosense.core.contracts import AxisContract, MetadataRequirement
-from octosense.core.errors import DimensionError
+from octosense.core.errors import DimensionError, MetadataError
 from octosense.io.semantics.schema import AxisMetadata, AxisSchema
 from octosense.io.tensor import RadioTensor, is_tracking_meta
 from octosense.transforms.core.base import BaseTransform
@@ -39,8 +39,7 @@ def _get_window(
         return None
     fn = _WINDOWS.get(name)
     if fn is None:
-        raise ValueError(
-            f"Unknown window '{name}'. Choose from {list(_WINDOWS)}")
+        raise ValueError(f"Unknown window '{name}'. Choose from {list(_WINDOWS)}")
     return fn(size, device=device).to(dtype=dtype.to_real() if dtype.is_complex else dtype)
 
 
@@ -61,8 +60,15 @@ class RangeFFT(BaseTransform):
 
     Physical relationship::
 
-        range_resolution = c / (2 * bandwidth)       (metres)
-        range_bins[k]    = k * range_resolution       (metres)
+        nominal_resolution = c / (2 * bandwidth)       (metres)
+        range_resolution   = nominal_resolution * N_adc / min(N_adc, N_fft)
+        range_bin_spacing  = nominal_resolution * N_adc / N_fft
+        range_bins[k]     = k * range_bin_spacing     (metres)
+
+    ``bandwidth`` covers the full input ADC interval. ``range_resolution`` is the
+    bandwidth-limited resolution of the retained interval, before window-function
+    broadening. Truncating the FFT discards trailing samples and reduces the observed
+    bandwidth; zero padding only refines the bin spacing.
 
     Args:
         axis: Input axis name to transform (default ``"adc"``).
@@ -71,6 +77,14 @@ class RangeFFT(BaseTransform):
     """
 
     def __init__(self, axis: str = "adc", window: str = "hann", n_fft: int | None = None) -> None:
+        """Configure orthonormal FFT over fast-time ADC samples.
+
+        Args:
+            axis (str, optional): Fast-time axis. Default: ``"adc"``.
+            window (str, optional): ``"hann"``, ``"hamming"``, ``"blackman"``, or ``"none"``.
+                Default: ``"hann"``.
+            n_fft (int, optional): Output FFT length; defaults to input length.
+        """
         super().__init__()
         self.axis = axis
         self.window = window
@@ -78,6 +92,7 @@ class RangeFFT(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require the selected axis plus complex data and bandwidth in Hz."""
         return AxisContract(
             required_axes=[self.axis],
             output_axes=["range"],
@@ -89,17 +104,40 @@ class RangeFFT(BaseTransform):
 
     @property
     def output_contract(self) -> AxisContract:
+        """Declare a ``range`` replacement axis."""
         return AxisContract(output_axes=["range"])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Compute the radar FFT and replace the selected axis by ``range``.
+
+        Args:
+            x (RadioTensor): Radar data satisfying the operator's physical contract.
+
+        Returns:
+            RadioTensor: Complex FFT data preserving other dimensions. Metadata is
+                copied; dependent source coordinates are removed and output bins added.
+                Range coordinates scale by the input-to-FFT length ratio. Zero padding
+                refines bin spacing without changing bandwidth-limited resolution;
+                truncation reduces the observation bandwidth and worsens that resolution.
+
+        Raises:
+            DimensionError: If required axes or physical metadata are absent.
+            ValueError: If the window name is unsupported.
+        """
+        bandwidth = x.metadata.bandwidth
+        if (
+            bandwidth is None
+            or isinstance(bandwidth, (bool, np.bool_))
+            or not math.isfinite(bandwidth)
+            or bandwidth <= 0
+        ):
+            raise MetadataError("RangeFFT requires finite positive bandwidth in Hz")
         dim = x.axis_schema.index(self.axis)
         data = x.as_tensor()
         n = self.n_fft or data.shape[dim]
 
         # Window
-        win = _get_window(
-            self.window, data.shape[dim], device=data.device, dtype=data.dtype)
+        win = _get_window(self.window, data.shape[dim], device=data.device, dtype=data.dtype)
         if win is not None:
             shape = [1] * data.ndim
             shape[dim] = -1
@@ -118,16 +156,19 @@ class RangeFFT(BaseTransform):
 
         # Metadata update
         track_meta = is_tracking_meta()
-        meta = x.metadata.copy() if track_meta else x.metadata
+        meta = x.metadata.copy()
+        meta.drop_coords_for_axes([self.axis], "FFT replaces source axis")
+        nominal_resolution = _C / (2.0 * bandwidth)
+        input_length = data.shape[dim]
+        range_res = nominal_resolution * input_length / min(input_length, n)
+        range_bin_spacing = nominal_resolution * input_length / n
+        range_coords = np.arange(n, dtype=np.float64) * range_bin_spacing
+        meta.set_coord("range", range_coords, "m")
+        meta.extra["range_resolution"] = range_res
+        meta.extra["range_bin_spacing"] = range_bin_spacing
         if track_meta:
-            bandwidth = meta.bandwidth
-            range_res = _C / (2.0 * bandwidth)
-            range_coords = np.arange(n, dtype=np.float64) * range_res
-            meta.set_coord("range", range_coords, "m")
-            meta.extra["range_resolution"] = range_res
             meta.add_transform(
-                "RangeFFT", {"axis": self.axis,
-                             "window": self.window, "n_fft": self.n_fft}
+                "RangeFFT", {"axis": self.axis, "window": self.window, "n_fft": self.n_fft}
             )
 
         return RadioTensor(out, new_schema, meta)
@@ -161,6 +202,14 @@ class DopplerFFT(BaseTransform):
     """
 
     def __init__(self, axis: str = "chirp", window: str = "hann", fft_shift: bool = True) -> None:
+        """Configure orthonormal FFT over slow-time chirps.
+
+        Args:
+            axis (str, optional): Slow-time axis. Default: ``"chirp"``.
+            window (str, optional): Hann, Hamming, Blackman, or ``"none"`` window.
+                Default: ``"hann"``.
+            fft_shift (bool, optional): Center the data spectrum. Default: ``True``.
+        """
         super().__init__()
         self.axis = axis
         self.window = window
@@ -168,6 +217,7 @@ class DopplerFFT(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require the selected axis plus chirp period in seconds and center frequency in Hz."""
         return AxisContract(
             required_axes=[self.axis],
             output_axes=["doppler"],
@@ -179,10 +229,26 @@ class DopplerFFT(BaseTransform):
 
     @property
     def output_contract(self) -> AxisContract:
+        """Declare a ``doppler`` replacement axis."""
         return AxisContract(output_axes=["doppler"])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Compute the radar FFT and replace the selected axis by ``doppler``.
+
+        Args:
+            x (RadioTensor): Radar data satisfying the operator's physical contract.
+
+        Returns:
+            RadioTensor: Complex FFT data preserving other dimensions. Metadata is
+                copied; dependent source coordinates are removed and output bins added.
+                Doppler spacing is ``c / (2 * center_freq * N * chirp_period)`` m/s.
+                Coordinates follow the data's FFT order, including for odd lengths and
+                when ``fft_shift=False``.
+
+        Raises:
+            DimensionError: If required axes or physical metadata are absent.
+            ValueError: If the window name is unsupported.
+        """
 
         # Always validate chirp_period regardless of TrackMeta/PerformanceMode
         chirp_period = x.metadata.chirp_period
@@ -218,21 +284,23 @@ class DopplerFFT(BaseTransform):
         new_axes[dim] = "doppler"
         meta_dict = dict(x.axis_schema.axis_metadata)
         meta_dict.pop(self.axis, None)
-        meta_dict["doppler"] = AxisMetadata(
-            "doppler", "m/s", "Doppler velocity bins")
+        meta_dict["doppler"] = AxisMetadata("doppler", "m/s", "Doppler velocity bins")
         new_schema = AxisSchema(axes=tuple(new_axes), axis_metadata=meta_dict)
 
         # Metadata
         track_meta = is_tracking_meta()
-        meta = x.metadata.copy() if track_meta else x.metadata
+        meta = x.metadata.copy()
+        meta.drop_coords_for_axes([self.axis], "FFT replaces source axis")
+        if meta.center_freq is None:
+            raise MetadataError("DopplerFFT requires center_freq in Hz")
+        wavelength = _C / meta.center_freq
+        doppler_res = wavelength / (2.0 * n * chirp_period)
+        doppler_coords = np.fft.fftfreq(n, d=chirp_period) * wavelength / 2.0
+        if self.fft_shift:
+            doppler_coords = np.fft.fftshift(doppler_coords)
+        meta.set_coord("doppler", doppler_coords, "m/s")
+        meta.extra["doppler_resolution"] = doppler_res
         if track_meta:
-            wavelength = _C / meta.center_freq
-            chirp_period = meta.chirp_period
-            doppler_res = wavelength / (2.0 * n * chirp_period)
-            doppler_coords = np.arange(-n // 2, n - n //
-                                       2, dtype=np.float64) * doppler_res
-            meta.set_coord("doppler", doppler_coords, "m/s")
-            meta.extra["doppler_resolution"] = doppler_res
             meta.add_transform(
                 "DopplerFFT",
                 {"axis": self.axis, "window": self.window, "fft_shift": self.fft_shift},
@@ -248,19 +316,27 @@ class DopplerFFT(BaseTransform):
 
 @registered_operator(
     required_axes=[],
-    required_meta=[],
+    required_meta=["center_freq"],
     description="FFT-based angle estimation along virtual antenna dimension.",
 )
 class AngleFFT(BaseTransform):
     """FFT-based angle estimation along virtual antenna dimension.
 
     Transforms the ``ant`` axis to ``angle`` axis using zero-padded FFT
-    (conventional Bartlett beamforming).
+    for a half-wavelength uniform linear array. Positions are Cartesian metres in
+    antenna-axis order; signed angles are relative to broadside along that order.
+    At least two elements and ``center_freq`` are required to verify the spacing.
+    Other geometries must use a geometry-aware estimator.
 
     Physical relationship::
 
-        angle_bins = arcsin(linspace(-1, 1, num_angle_bins))   (radians)
+        angle_bins = arcsin(2 * fftfreq(num_angle_bins))      (radians)
         angle_resolution ≈ 2 / num_angle_bins                  (radians)
+
+    The coordinate grid is shifted exactly when the FFT data is shifted.
+    ``angle_resolution`` is the approximate broadside bin spacing, not the array's
+    physical angular resolution. Half-wavelength spacing permits 0.1% relative
+    rounding error, including legacy profiles using ``c = 3e8``.
 
     Args:
         axis: Input axis name (default ``"ant"``).
@@ -269,6 +345,13 @@ class AngleFFT(BaseTransform):
     """
 
     def __init__(self, axis: str = "ant", num_angle_bins: int = 64, fft_shift: bool = True) -> None:
+        """Configure antenna-axis FFT with an angular output grid.
+
+        Args:
+            axis (str, optional): Antenna axis. Default: ``"ant"``.
+            num_angle_bins (int, optional): FFT output length. Default: ``64``.
+            fft_shift (bool, optional): Center the data spectrum. Default: ``True``.
+        """
         super().__init__()
         self.axis = axis
         self.num_angle_bins = num_angle_bins
@@ -276,31 +359,77 @@ class AngleFFT(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require antenna positions in metres and frequency to verify ULA spacing."""
         return AxisContract(
             required_axes=[self.axis],
             output_axes=["angle"],
+            required_metadata=[MetadataRequirement("center_freq", "physical", required=True)],
             required_extra_fields=["antenna_positions"],
         )
 
     @property
     def output_contract(self) -> AxisContract:
+        """Declare a ``angle`` replacement axis."""
         return AxisContract(output_axes=["angle"])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Compute the radar FFT and replace the selected axis by ``angle``.
+
+        Args:
+            x (RadioTensor): Radar data satisfying the operator's physical contract.
+
+        Returns:
+            RadioTensor: Complex FFT data preserving other dimensions. Metadata is
+                copied; dependent source coordinates are removed and output bins added.
+                Angle coordinates use ``degrees(arcsin(2 * fftfreq(N)))`` and follow
+                the same shift as the data. The half-wavelength ULA geometry is checked
+                before interpreting FFT bins as angles.
+
+        Raises:
+            DimensionError: If physical metadata is absent or the array is not a
+                half-wavelength ULA with one position per antenna.
+            RuntimeError: If the FFT length is invalid.
+        """
 
         # Check antenna_positions in metadata.extra
         if "antenna_positions" not in x.metadata.extra:
             raise DimensionError(
                 "AngleFFT requires 'antenna_positions' in metadata.extra.\n"
-                "Current extra keys: " +
-                str(list(x.metadata.extra.keys())) + "\n"
+                "Current extra keys: " + str(list(x.metadata.extra.keys())) + "\n"
                 "Fix: Ensure the reader sets metadata.extra['antenna_positions'] "
                 "to a list of (x, y, z) tuples."
             )
 
         dim = x.axis_schema.index(self.axis)
         data = x.as_tensor()
+
+        center_freq = x.metadata.center_freq
+        if center_freq is None or not math.isfinite(center_freq) or center_freq <= 0:
+            raise DimensionError(
+                "AngleFFT requires finite positive center_freq in Hz to verify "
+                "half-wavelength antenna_positions in metres."
+            )
+        try:
+            positions = np.asarray(x.metadata.extra["antenna_positions"], dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise DimensionError(
+                "AngleFFT antenna_positions must be numeric (N, 3) metres."
+            ) from exc
+        count = data.shape[dim]
+        if positions.shape != (count, 3) or count < 2 or not np.all(np.isfinite(positions)):
+            raise DimensionError(
+                "AngleFFT antenna_positions must contain one finite (x, y, z) position "
+                f"per antenna, with at least two antennas; expected ({count}, 3)."
+            )
+        steps = np.diff(positions, axis=0)
+        half_wavelength = _C / center_freq / 2.0
+        if not np.allclose(
+            steps, steps[0], rtol=1e-5, atol=half_wavelength * 1e-6
+        ) or not np.isclose(np.linalg.norm(steps[0]), half_wavelength, rtol=1e-3, atol=0.0):
+            raise DimensionError(
+                "AngleFFT supports only half-wavelength uniform linear antenna_positions "
+                "in antenna-axis order; use a geometry-aware estimator for other arrays."
+            )
 
         # Zero-padded FFT along antenna dimension
         out = torch.fft.fft(data, n=self.num_angle_bins, dim=dim, norm="ortho")
@@ -317,21 +446,25 @@ class AngleFFT(BaseTransform):
 
         # Metadata
         track_meta = is_tracking_meta()
-        meta = x.metadata.copy() if track_meta else x.metadata
+        meta = x.metadata.copy()
+        meta.drop_coords_for_axes([self.axis], "FFT replaces source axis")
+        n = self.num_angle_bins
+        angle_res_rad = 2.0 / n
+        angle_res_deg = float(np.rad2deg(angle_res_rad))
+        # Angle coordinates in degrees via arcsin mapping
+        u = 2.0 * np.fft.fftfreq(n)
+        if self.fft_shift:
+            u = np.fft.fftshift(u)
+        angle_coords = np.rad2deg(np.arcsin(np.clip(u, -1, 1)))
+        meta.set_coord("angle", angle_coords, "deg")
+        meta.extra["angle_resolution"] = angle_res_deg
         if track_meta:
-            n = self.num_angle_bins
-            angle_res_rad = 2.0 / n
-            angle_res_deg = float(np.rad2deg(angle_res_rad))
-            # Angle coordinates in degrees via arcsin mapping
-            u = np.linspace(-1, 1, n, endpoint=True)
-            angle_coords = np.rad2deg(np.arcsin(np.clip(u, -1, 1)))
-            meta.set_coord("angle", angle_coords, "deg")
-            meta.extra["angle_resolution"] = angle_res_deg
             meta.add_transform(
                 "AngleFFT",
                 {"axis": self.axis, "num_angle_bins": n, "fft_shift": self.fft_shift},
             )
 
         return RadioTensor(out, new_schema, meta)
+
 
 __all__ = ["AngleFFT", "DopplerFFT", "RangeFFT"]

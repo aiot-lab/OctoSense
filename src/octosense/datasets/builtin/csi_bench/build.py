@@ -2,237 +2,338 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from octosense.datasets.base import resolve_dataset_root
-from octosense.datasets.catalog import get_dataset_binding_payload, list_dataset_binding_ids
-from octosense.datasets.core.materialization import (
-    artifact_split_payload,
-    build_manifest_backed_view,
+from octosense.datasets.card import resolve_sources
+from octosense.datasets.catalog import (
+    get_dataset_binding_payload,
+    get_dataset_card,
 )
+from octosense.datasets.core.manifest import manifest_from_rows
+from octosense.datasets.core.packaged_metadata import (
+    acquire_public_or_require_local_root,
+    build_snapshot_view,
+    read_packaged_parquet,
+)
+from octosense.datasets.core.schema import builtin_dataset_metadata
 from octosense.datasets.core.task_binding import (
     canonical_task_semantics,
+    materialize_dataset_target_schema,
     resolve_dataset_task_binding_payload,
-    resolve_materialized_task_identity,
+    task_vocabulary_labels,
 )
+from octosense.datasets.views.dataset_view import DatasetView, deferred_sample_describe_node
 
-from ...core.builder import DatasetBuildArtifact, DatasetBuildRequest
-from ...core.manifest import manifest_from_rows
-from .ingest import CSIBenchDataset
-from .manifest import build_csi_bench_manifest_rows, plan_csi_bench_manifest
-
-DATASET_ID = "csi_bench"
+from .ingest import (
+    CSI_BENCH_WIFI_BANDWIDTH,
+    CSI_BENCH_WIFI_CENTER_FREQ,
+    CSI_BENCH_WIFI_NOMINAL_SAMPLE_RATE,
+    DATASET_ID,
+    CSIBenchDataset,
+    _csi_bench_reader_id_prefix,
+    _csi_bench_signal_profile,
+    _require_string,
+    _resolve_task_root,
+    localization_target_layout,
+    resolve_csi_bench_storage_root,
+)
 
 if TYPE_CHECKING:
     from octosense.datasets.base import DatasetLoadRequest
-    from octosense.datasets.views.dataset_view import DatasetView
+
+_METADATA_DIR = Path(__file__).resolve().parent / "metadata"
+
+_COHORT_LABEL_COLUMNS: dict[str, str] = {
+    "human-activity-recognition": "label_har",
+    "human-identification": "label_hid",
+    "proximity-recognition": "label_prox",
+}
 
 
-def _requires_label_mapping(target_kind: str) -> bool:
-    return str(target_kind).strip() == "categorical_label"
+def _packaged_parquet_path(task: str) -> Path:
+    if task in _COHORT_LABEL_COLUMNS:
+        return _METADATA_DIR / "human-cohort.parquet"
+    return _METADATA_DIR / f"{task}.parquet"
 
 
-def _resolve_binding_contract(
-    *,
-    binding_kind: str,
-    binding_id: str | None,
-) -> dict[str, Any]:
-    candidate = "" if binding_id in {None, ""} else str(binding_id).strip()
-    available = list_dataset_binding_ids(DATASET_ID, binding_kind=binding_kind)
-    if not candidate:
-        supported = ", ".join(available) or "<none>"
-        raise ValueError(
-            f"CSI-Bench requires an explicit {binding_kind}; "
-            "implicit default/singleton fallback is not supported. "
-            f"Supported bindings: {supported}."
-        )
-    if candidate not in available:
-        supported = ", ".join(available) or "<none>"
-        raise ValueError(
-            f"CSI-Bench {binding_kind} must be one of: {supported}. Received {candidate!r}."
-        )
-    return get_dataset_binding_payload(
+def _snapshot_label_mapping(binding: dict[str, Any]) -> dict[str, int]:
+    """Read this task's packaged class mapping from its label metadata."""
+    task = binding["binding_id"]
+    labels = task_vocabulary_labels(binding, owner=f"CSI-Bench task {task!r}")
+    if not labels:
+        raise ValueError(f"CSI-Bench task {task!r} must reference a packaged label vocabulary.")
+    return {name: index for index, name in enumerate(labels)}
+
+
+def population_cache_files(request: DatasetLoadRequest) -> tuple[Path, ...]:
+    """Track task metadata and split manifests used to materialize a population."""
+    card = get_dataset_card(DATASET_ID)
+    if card is None:
+        raise RuntimeError("CSI-Bench card is unavailable")
+    task = request.task or card.default.task
+    binding = get_dataset_binding_payload(
         DATASET_ID,
-        binding_kind=binding_kind,
-        binding_id=candidate,
+        binding_kind="task",
+        binding_id=task,
+    )
+    if request.dataset_root is None and not os.environ.get("OCTOSENSE_DATASETS_ROOT"):
+        return (_packaged_parquet_path(task),)
+    root = resolve_csi_bench_storage_root(
+        resolve_dataset_root(DATASET_ID, override=request.dataset_root)
+    )
+    task_root = _resolve_task_root(root, str(binding["task_name"]))
+    return (
+        task_root / "metadata" / "sample_metadata.csv",
+        task_root / "metadata" / "label_mapping.json",
     )
 
 
-def _resolve_config_contract(binding_id: str | None = None) -> dict[str, Any]:
-    resolved = _resolve_binding_contract(
-        binding_kind="config",
-        binding_id=binding_id,
-    )
-    variant = resolved.get("variant")
-    if variant in {None, ""}:
-        raise ValueError("CSI-Bench config binding must declare variant.")
-    if str(variant) != str(resolved["binding_id"]):
+def build_population(request: DatasetLoadRequest) -> DatasetView:
+    """Build the whole unsplit CSI-Bench DatasetView for the requested task."""
+    card = get_dataset_card(DATASET_ID)
+    if card is None:
+        raise RuntimeError("CSI-Bench card is unavailable")
+
+    if request.modalities and len(request.modalities) != 1:
         raise ValueError(
-            "CSI-Bench config bindings must use canonical ids. "
-            f"binding_id={resolved['binding_id']!r}, variant={variant!r}"
+            "CSI-Bench loads one modality per view; "
+            f"received modalities={list(request.modalities)!r}."
         )
-    return resolved
+    modality = request.modalities[0] if request.modalities else card.default.modality
+    if modality not in card.modalities:
+        raise ValueError(
+            f"Unsupported modality {modality!r} for CSI-Bench. "
+            f"Supported modalities: {sorted(card.modalities)}."
+        )
 
+    variant = request.variant or card.default.variant
+    representation = str(request.representation or card.default.representation)
+    task = request.task or card.default.task
 
-def _resolve_task_binding_contract(binding_id: str | None = None) -> dict[str, Any]:
-    return _resolve_binding_contract(
-        binding_kind="task_binding",
-        binding_id=binding_id,
+    resolve_sources(card, variant=variant, modality=modality, representation=representation)
+
+    task_binding = get_dataset_binding_payload(
+        DATASET_ID,
+        binding_kind="task",
+        binding_id=task,
     )
+    task_name = str(task_binding.get("task_name") or "").strip()
+    if not task_name:
+        raise ValueError(f"CSI-Bench task '{task}' must define task_name.")
 
+    if request.dataset_root is None and not os.environ.get("OCTOSENSE_DATASETS_ROOT"):
+        parquet_path = _packaged_parquet_path(task)
+        raw_rows = read_packaged_parquet(parquet_path)
+        if task == "localization" and raw_rows and isinstance(raw_rows[0].get("label"), list):
+            coord_dim = len(raw_rows[0]["label"])
+            task_binding = {
+                **task_binding,
+                "task_id": "localization/position",
+                "target_binding": {
+                    "source": "metadata_rows",
+                    "fields": {"position": "label"},
+                    "shape_source": {"position": {"source": "inline", "value": [coord_dim]}},
+                },
+            }
 
-def _artifact_materialization(artifact: DatasetBuildArtifact) -> dict[str, object]:
-    payload = getattr(artifact, "materialization", None)
-    if payload is None:
-        return {}
-    if not isinstance(payload, dict):
-        raise ValueError("CSI-Bench artifact materialization payload must be a mapping.")
-    return payload
+        binding_payload = resolve_dataset_task_binding_payload(task_binding, owner="CSI-Bench")
+        task_id = str(binding_payload["task_id"])
+        task_kind, target_kind = canonical_task_semantics(task_id)
+        target_schema = materialize_dataset_target_schema(
+            binding_payload,
+            task_binding=task_binding,
+            owner=f"CSI-Bench task '{task}'",
+            include_slots_and_leakage=True,
+        )
 
+        is_categorical = str(target_kind).strip() == "categorical_label"
+        label_mapping = _snapshot_label_mapping(task_binding) if is_categorical else None
+        idx_to_label = (
+            {idx: name for name, idx in label_mapping.items()}
+            if label_mapping is not None
+            else {}
+        )
+        cohort_label_col = _COHORT_LABEL_COLUMNS.get(task)
 
-def _dataset_target_schema(
-    binding_payload: dict[str, object],
-    *,
-    owner: str,
-) -> dict[str, object]:
-    target_schema = binding_payload.get("dataset_target_schema")
-    if not isinstance(target_schema, dict):
-        raise ValueError(f"{owner} is missing dataset_target_schema.")
-    return dict(target_schema)
+        clean_rows: list[dict[str, Any]] = []
+        for raw_row in raw_rows:
+            row = dict(raw_row)
+            if cohort_label_col is not None:
+                label_value = row[cohort_label_col]
+                for col in _COHORT_LABEL_COLUMNS.values():
+                    row.pop(col, None)
+                row["label"] = label_value
+            if is_categorical:
+                label_idx = int(row["label"])
+                label_name = idx_to_label.get(label_idx)
+                if label_name is None:
+                    raise ValueError(
+                        f"Unknown packaged label index {label_idx} for CSI-Bench task {task!r}."
+                    )
+                raw_label_name = row.get("label_name")
+                if raw_label_name is not None:
+                    existing_name = str(raw_label_name).strip()
+                    if label_mapping is None or existing_name not in label_mapping:
+                        raise ValueError(
+                            f"Unknown packaged label_name {existing_name!r} for CSI-Bench "
+                            f"task {task!r}."
+                        )
+                    if label_mapping[existing_name] != label_idx:
+                        raise ValueError(
+                            f"Packaged label_name {existing_name!r} disagrees with label index "
+                            f"{label_idx} for CSI-Bench task {task!r}."
+                        )
+                row["label_name"] = label_name
+                if task == "proximity-recognition":
+                    row["distance"] = label_name
+            row["subject_id"] = str(row["user"])
+            clean_rows.append(row)
 
+        population_ids = frozenset(str(row["sample_id"]) for row in clean_rows)
+        users = sorted({str(row["user"]) for row in clean_rows})
+        structured_target_kind = (
+            "coordinates" if str(target_kind).strip() == "coordinates" else None
+        )
+        label_shape = target_schema.get("label")
+        dataset_local_target_schema: dict[str, object] = (
+            {"label": list(label_shape) if isinstance(label_shape, list) else []}
+            if structured_target_kind == "coordinates"
+            else {}
+        )
+        dataset_metadata = builtin_dataset_metadata(
+            DATASET_ID,
+            name=f"CSI-Bench {task_name}",
+            modalities=("wifi",),
+            sample_count=len(clean_rows),
+            users=users,
+            gestures=sorted(label_mapping.keys()) if label_mapping is not None else [],
+            device_type=_require_string(
+                _csi_bench_signal_profile(),
+                "device_type",
+                owner="CSI-Bench schema.yaml signal_profile",
+            ),
+            center_freq=CSI_BENCH_WIFI_CENTER_FREQ,
+            bandwidth=CSI_BENCH_WIFI_BANDWIDTH,
+            nominal_sample_rate=CSI_BENCH_WIFI_NOMINAL_SAMPLE_RATE,
+            extra={
+                "variant": variant,
+                "representation": representation,
+                "task": task,
+                "task_name": task_name,
+                "target_kind": structured_target_kind,
+                "target_schema": dataset_local_target_schema,
+            },
+        )
+        sample_describe_node = deferred_sample_describe_node(
+            schema_source="csi_bench/schema.yaml",
+            fields={
+                "dataset": DATASET_ID,
+                "variant": variant,
+                "representation": representation,
+                "modality": "wifi",
+                "reader_id": _csi_bench_reader_id_prefix(),
+            },
+        )
+        leakage_keys = (
+            tuple(str(k) for k in task_binding["leakage_keys"])
+            if "leakage_keys" in task_binding
+            else None
+        )
 
-def _resolve_artifact_task_contract(
-    materialization: dict[str, object],
-    *,
-    owner: str,
-) -> tuple[str, str, str, dict[str, object]]:
-    task_id, target_schema = resolve_materialized_task_identity(
-        materialization,
-        owner=owner,
-    )
+        def _acquire_root() -> Path:
+            return acquire_public_or_require_local_root(
+                DATASET_ID,
+                variant=variant,
+                modalities=(modality,),
+                representation=representation,
+                source_root=request.source_root,
+            )
+
+        def _materialize_dataset(resolved_root: Path) -> CSIBenchDataset:
+            return CSIBenchDataset(
+                resolved_root,
+                variant=variant,
+                representation=representation,
+                task=task,
+                task_name=task_name,
+                canonical_label_mapping=label_mapping,
+            )
+
+        return build_snapshot_view(
+            dataset_id=DATASET_ID,
+            variant=variant,
+            rows=clean_rows,
+            dataset_metadata=dataset_metadata,
+            task_id=task_id,
+            acquire_root_fn=_acquire_root,
+            materialize_dataset_fn=_materialize_dataset,
+            label_mapping=label_mapping,
+            target_schema=target_schema,
+            sample_describe_node=sample_describe_node,
+            leakage_keys=leakage_keys,
+            extra_dataset_attrs={
+                "_population_sample_ids": population_ids,
+                "task_name": task_name,
+            },
+        )
+
+    dataset_root = resolve_dataset_root(DATASET_ID, override=request.dataset_root)
+    if task == "localization":
+        loc_task_id, target_shape = localization_target_layout(dataset_root)
+        semantic_field = "class_label" if loc_task_id == "classification/location" else "position"
+        task_binding = {
+            **task_binding,
+            "task_id": loc_task_id,
+            "target_binding": {
+                "source": "metadata_rows",
+                "fields": {semantic_field: "label"},
+                "shape_source": {semantic_field: {"source": "inline", "value": target_shape}},
+            },
+        }
+
+    binding_payload = resolve_dataset_task_binding_payload(task_binding, owner="CSI-Bench")
+    task_id = str(binding_payload["task_id"])
     task_kind, target_kind = canonical_task_semantics(task_id)
-    return task_id, task_kind, target_kind, target_schema
-
-
-def build(request: DatasetBuildRequest) -> DatasetBuildArtifact:
-    if request.dataset_root is None:
-        raise ValueError("CSI-Bench builder requires request.dataset_root to be resolved.")
-
-    config = _resolve_config_contract(request.variant)
-    variant = str(config["binding_id"])
-
-    task_binding = _resolve_task_binding_contract(request.task_binding)
-    binding_payload = resolve_dataset_task_binding_payload(
-        task_binding,
-        owner="CSI-Bench",
-    )
-    dataset_target_schema = _dataset_target_schema(
+    target_schema = materialize_dataset_target_schema(
         binding_payload,
-        owner="CSI-Bench task binding compiler payload",
+        task_binding=task_binding,
+        owner=f"CSI-Bench task '{task}'",
+        include_slots_and_leakage=True,
     )
-    task_name = task_binding.get("task_name")
-    if task_name in {None, ""}:
-        raise ValueError("CSI-Bench task binding must define task_name.")
 
-    manifest_plan = plan_csi_bench_manifest(
-        request,
+    dataset = CSIBenchDataset(
+        dataset_root,
         variant=variant,
-        task_name=str(task_name),
-        task_binding=str(binding_payload["task_binding"]),
+        representation=representation,
+        task=task,
+        task_name=task_name,
     )
-    manifest_rows = build_csi_bench_manifest_rows(request, plan=manifest_plan)
-    return DatasetBuildArtifact(
+    metadata_rows = dataset.metadata_rows()
+    manifest = manifest_from_rows(metadata_rows, dataset_id=DATASET_ID, variant=variant)
+    label_mapping = (
+        dataset.get_label_mapping() if str(target_kind).strip() == "categorical_label" else None
+    )
+    return DatasetView(
+        dataset,
+        list(range(len(dataset))),
         dataset_id=DATASET_ID,
         variant=variant,
-        manifest=manifest_from_rows(
-            manifest_rows,
-            dataset_id=DATASET_ID,
-            variant=variant,
-        ),
-        dataset_root=request.dataset_root,
-        materialization={
-            "split_scheme": manifest_plan.split_scheme_id,
-            "task_binding": str(binding_payload["task_binding"]),
-            "task_id": str(binding_payload["task_id"]),
-            "task_name": str(task_name),
-            "target_schema": dataset_target_schema,
-            "resolved_split_ids": dict(manifest_plan.split_ids_by_name),
-        },
-    )
-
-
-def materialize_views_from_artifact(
-    request: "DatasetLoadRequest",
-    artifact: DatasetBuildArtifact,
-) -> tuple[
-    str,
-    dict[str, int] | None,
-    str,
-    str,
-    dict[str, object] | None,
-    dict[str, "DatasetView"],
-]:
-    resolved_path = resolve_dataset_root(DATASET_ID, override=request.dataset_root)
-    materialization = _artifact_materialization(artifact)
-    variant = str(getattr(artifact, "variant", "")).strip()
-    if not variant:
-        raise ValueError("CSI-Bench artifact is missing a canonical variant.")
-    task_name = str(materialization.get("task_name", "")).strip()
-    if not task_name:
-        raise ValueError("CSI-Bench artifact materialization payload is missing task_name.")
-    resolved_split_ids = materialization.get("resolved_split_ids")
-    if not isinstance(resolved_split_ids, dict):
-        raise ValueError(
-            "CSI-Bench artifact materialization payload is missing resolved_split_ids."
-        )
-    split_ids_by_name = {
-        split_name: str(resolved_split_ids[split_name])
-        for split_name in ("train", "val", "test")
-    }
-    split_datasets = {
-        split_name: CSIBenchDataset(
-            resolved_path,
-            variant=variant,
-            task_name=task_name,
-            split_name=split_ids_by_name[split_name],
-        )
-        for split_name in ("train", "val", "test")
-    }
-    task_id, task_kind, target_kind, target_schema = _resolve_artifact_task_contract(
-        materialization,
-        owner="CSI-Bench artifact materialization payload",
-    )
-    label_mapping = (
-        split_datasets["train"].get_label_mapping() if _requires_label_mapping(target_kind) else None
-    )
-    views_by_split: dict[str, DatasetView] = {}
-    for split_name, source_dataset in split_datasets.items():
-        metadata_rows, manifest_rows = artifact_split_payload(artifact, split=split_name)
-        views_by_split[split_name] = build_manifest_backed_view(
-            dataset=source_dataset,
-            indices=list(range(len(source_dataset))),
-            dataset_id=DATASET_ID,
-            variant=variant,
-            split=split_name,
-            task_id=task_id,
-            label_mapping=label_mapping,
-            target_schema=dict(target_schema),
-            metadata_rows=metadata_rows,
-            manifest_rows=manifest_rows,
-        )
-
-    return (
-        variant,
-        label_mapping,
-        task_kind,
-        target_kind,
-        dict(target_schema),
-        views_by_split,
+        split="all",
+        task_id=task_id,
+        label_mapping=label_mapping,
+        target_schema=target_schema,
+        dataset_metadata=dataset.dataset_metadata,
+        metadata_rows=metadata_rows,
+        _manifest=manifest,
     )
 
 
 __all__ = [
+    "CSIBenchDataset",
     "DATASET_ID",
-    "build",
-    "materialize_views_from_artifact",
+    "build_population",
+    "population_cache_files",
 ]

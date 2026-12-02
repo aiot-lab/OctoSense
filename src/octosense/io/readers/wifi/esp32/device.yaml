@@ -15,7 +15,7 @@ valid_csi_formats:
   - 256
   - 384
 format_to_subcarriers:
-  106: 56
+  106: 53
   114: 57
   128: 64
   234: 117

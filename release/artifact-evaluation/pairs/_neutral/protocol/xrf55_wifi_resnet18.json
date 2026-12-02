@@ -1,0 +1,66 @@
+{
+  "pair_key": "xrf55_wifi_resnet18",
+  "dataset": "xrf55",
+  "modality": "wifi",
+  "task_kind": "classification",
+  "split": {
+    "name": "scene1_source_derived",
+    "variant": "full",
+    "representation": "preprocessed",
+    "scheme": "trial_split",
+    "task": "activity55",
+    "task_id": "classification/activity",
+    "seed": 41,
+    "splits": [
+      "train",
+      "test"
+    ],
+    "num_classes": 55
+  },
+  "seed": 41,
+  "epochs": 100,
+  "batch_size": 64,
+  "optimizer": "Adam",
+  "lr": 0.001,
+  "weight_decay": 0.0,
+  "optimizer_params": {},
+  "scheduler": null,
+  "scheduler_params": {},
+  "loss": "cross_entropy",
+  "loss_params": {},
+  "early_stopping": null,
+  "checkpoint": "final",
+  "drop_last": false,
+  "primary_metric": "accuracy",
+  "primary_metric_split": "test",
+  "input_shape": [
+    270,
+    1000
+  ],
+  "with_model": {
+    "id": "resnet1d",
+    "overrides": {
+      "in_channels": 270,
+      "num_classes": 55
+    }
+  },
+  "reference_model": {
+    "module": "xrf55_resnet1d",
+    "factory": "build_xrf55_resnet1d",
+    "kwargs": {
+      "in_channels": 270,
+      "num_classes": 55
+    }
+  },
+  "state_dict_prefix": "",
+  "paper": {
+    "first_batch_wo": 0.31,
+    "first_batch_w": 0.3,
+    "epoch_wo": 51.95,
+    "epoch_w": 61.57,
+    "mem_wo": 0.47,
+    "mem_w": 0.47,
+    "lloc_wo": 114,
+    "lloc_w": 20
+  }
+}

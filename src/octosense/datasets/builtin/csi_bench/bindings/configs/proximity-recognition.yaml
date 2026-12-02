@@ -1,7 +1,0 @@
-variant: proximity-recognition
-variant_key: proximity-recognition
-modality: wifi
-paths:
-  metadata_csv: metadata/sample_metadata.csv
-  label_mapping: metadata/label_mapping.json
-  splits_dir: splits

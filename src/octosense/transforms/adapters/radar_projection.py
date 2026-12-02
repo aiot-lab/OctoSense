@@ -66,17 +66,13 @@ class _RadarProjectionBase(BaseTransform):
     ) -> RadioTensor:
         new_axes = tuple(axis for axis in x.axis_schema.axes if axis != remove_axis)
         new_axis_meta = {
-            axis: meta
-            for axis, meta in x.axis_schema.axis_metadata.items()
-            if axis != remove_axis
+            axis: meta for axis, meta in x.axis_schema.axis_metadata.items() if axis != remove_axis
         }
         new_schema = AxisSchema(axes=new_axes, axis_metadata=new_axis_meta)
 
-        meta = x.metadata.copy() if is_tracking_meta() else x.metadata
+        meta = x.metadata.copy()
+        meta.drop_coords_for_axes([remove_axis], f"{record_name} reduces axis")
         if is_tracking_meta():
-            stale = [key for key in meta.coords if key not in new_axes]
-            for key in stale:
-                del meta.coords[key]
             meta.add_transform(
                 record_name,
                 record_params,
@@ -97,16 +93,38 @@ class ToRangeDoppler(_RadarProjectionBase):
         reduce: Literal["sum", "max", "mean"] = "sum",
         to_db: bool = False,
     ) -> None:
+        """Configure power reduction over the angle axis.
+
+        Args:
+            reduce (str, optional): ``"sum"``, ``"max"``, or ``"mean"`` of squared
+                magnitudes. Default: ``"sum"``.
+            to_db (bool, optional): Apply ``10 * log10(max(power, 1e-20))`` after
+                reduction. Default: ``False``.
+        """
         super().__init__()
         self.reduce = reduce
         self.to_db = bool(to_db)
 
     @property
     def output_contract(self) -> AxisContract:
+        """Remove the ``angle`` axis from the output schema."""
         return AxisContract(remove_axes=["angle"])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Reduce squared magnitudes over ``angle`` and optionally convert to dB.
+
+        Args:
+            x (RadioTensor): Radar cube containing range, doppler, and angle axes.
+
+        Returns:
+            RadioTensor: Real power projection with the ``angle`` dimension removed
+                and other dimensions unchanged. Metadata is copied; coordinates that
+                depend on the removed dimension are invalidated.
+
+        Raises:
+            DimensionError: If a required radar axis is absent.
+            ValueError: If the reduction mode is unknown.
+        """
         self._require_axes(x, output_name="ToRangeDoppler")
         reduced = self._reduce_axis(
             x.as_tensor(),
@@ -136,16 +154,38 @@ class ToRangeAngle(_RadarProjectionBase):
         reduce: Literal["sum", "max", "mean"] = "sum",
         to_db: bool = False,
     ) -> None:
+        """Configure power reduction over the doppler axis.
+
+        Args:
+            reduce (str, optional): ``"sum"``, ``"max"``, or ``"mean"`` of squared
+                magnitudes. Default: ``"sum"``.
+            to_db (bool, optional): Apply ``10 * log10(max(power, 1e-20))`` after
+                reduction. Default: ``False``.
+        """
         super().__init__()
         self.reduce = reduce
         self.to_db = bool(to_db)
 
     @property
     def output_contract(self) -> AxisContract:
+        """Remove the ``doppler`` axis from the output schema."""
         return AxisContract(remove_axes=["doppler"])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Reduce squared magnitudes over ``doppler`` and optionally convert to dB.
+
+        Args:
+            x (RadioTensor): Radar cube containing range, doppler, and angle axes.
+
+        Returns:
+            RadioTensor: Real power projection with the ``doppler`` dimension removed
+                and other dimensions unchanged. Metadata is copied; coordinates that
+                depend on the removed dimension are invalidated.
+
+        Raises:
+            DimensionError: If a required radar axis is absent.
+            ValueError: If the reduction mode is unknown.
+        """
         self._require_axes(x, output_name="ToRangeAngle")
         reduced = self._reduce_axis(
             x.as_tensor(),
@@ -162,6 +202,7 @@ class ToRangeAngle(_RadarProjectionBase):
             record_params={"reduce": self.reduce, "to_db": self.to_db},
         )
         return projected
+
 
 __all__ = [
     "ToRangeAngle",

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
 
-from octosense.benchmarks.protocols import (
-    canonical_execution_adapter_for_task_kind,
-    resolve_runtime_protocol_payload,
+from octosense.datasets.catalog import (
+    dataset_cards,
+    get_dataset_card,
+    resolve_dataset_task,
 )
+from octosense.datasets.core.task_binding import task_vocabulary_labels
 from octosense.specs.schemas.benchmark import BenchmarkSpec
 from octosense.specs.schemas.transform import TransformStepSpec
 from octosense.tasks import load as load_task
@@ -46,7 +48,7 @@ class _PresetSpec:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any] | None) -> "_PresetSpec":
+    def from_dict(cls, payload: Mapping[str, Any] | None) -> _PresetSpec:
         payload = dict(payload or {})
         preset_id = str(payload.get("preset_id", "") or "").strip()
         if not preset_id:
@@ -56,9 +58,7 @@ class _PresetSpec:
             raise TypeError("PresetSpec.variants must be a mapping")
         variants = {
             str(name): _PresetVariantSpec(
-                steps=tuple(
-                    _mapping_list(entry.get("steps"), field_name=f"variants.{name}.steps")
-                )
+                steps=tuple(_mapping_list(entry.get("steps"), field_name=f"variants.{name}.steps"))
             )
             for name, entry in variants_payload.items()
             for entry in [_mapping(entry, field_name=f"variants.{name}")]
@@ -86,26 +86,73 @@ def resolve_references(
     resolved.api_version = resolved.api_version.strip()
     resolved.kind = resolved.kind.strip()
     resolved.dataset.dataset_id = resolved.dataset.dataset_id.strip()
-    resolved.dataset.modalities = [item.strip() for item in resolved.dataset.modalities if item.strip()]
+    resolved.dataset.modalities = [
+        item.strip() for item in resolved.dataset.modalities if item.strip()
+    ]
     resolved.dataset.variant = _strip_optional(resolved.dataset.variant)
+    resolved.dataset.task = _strip_optional(resolved.dataset.task)
+    if isinstance(resolved.dataset.sensor, str):
+        resolved.dataset.sensor = _strip_optional(resolved.dataset.sensor)
+    resolved.dataset.representation = _strip_optional(resolved.dataset.representation)
     resolved.dataset.split_scheme = _strip_optional(resolved.dataset.split_scheme)
     resolved.dataset.dataset_root = _strip_optional(resolved.dataset.dataset_root)
-    resolved.task.task_id = resolved.task.task_id.strip()
-    resolved.task.task_binding = resolved.task.task_binding.strip()
+    resolved.task = _strip_optional(resolved.task)
     resolved.transform.preset_id = _strip_optional(resolved.transform.preset_id)
     for step in resolved.transform.steps:
         step.operator_id = step.operator_id.strip()
     resolved.model.model_id = resolved.model.model_id.strip()
     resolved.model.weights_id = _strip_optional(resolved.model.weights_id)
     resolved.runtime.device = resolved.runtime.device.strip()
-    if resolved.ingestion is not None:
-        resolved.ingestion.reader_id = resolved.ingestion.reader_id.strip().lower()
-        resolved.ingestion.source_root = _strip_optional(resolved.ingestion.source_root)
-        resolved.ingestion.file_glob = _strip_optional(resolved.ingestion.file_glob)
-        resolved.ingestion.label_source = _strip_optional(resolved.ingestion.label_source)
+
+    _resolve_dataset_and_task_defaults(resolved)
     _resolve_transform_references(resolved, context=context)
-    resolved.protocol = _resolve_benchmark_protocol(resolved)
+    _validate_protocol(resolved)
     return resolved
+
+
+def _resolve_dataset_and_task_defaults(spec: BenchmarkSpec) -> None:
+    dataset_id = spec.dataset.dataset_id
+    cards = dataset_cards()
+    if dataset_id in cards:
+        card = get_dataset_card(dataset_id)
+        if not spec.dataset.modalities:
+            spec.dataset.modalities = [card.default.modality]
+        ds_task, binding_payload = resolve_dataset_task(
+            dataset_id,
+            spec.dataset.task if spec.dataset.task is not None else spec.task,
+            variant=spec.dataset.variant or card.default.variant,
+        )
+        spec_task = str(binding_payload["task_id"]).strip()
+        if spec.dataset.task is not None and spec.task is not None and spec.task != spec_task:
+            raise ValueError(
+                f"BenchmarkSpec.task {spec.task!r} conflicts with dataset {dataset_id!r} "
+                f"task {ds_task!r} (canonical task {spec_task!r})."
+            )
+        spec.dataset.task = ds_task
+        spec.task = spec_task
+
+        target_kind = load_task(spec_task).target_schema.target_kind
+        if spec.model.model_id and target_kind == "categorical_label":
+            labels = task_vocabulary_labels(binding_payload)
+            if dataset_id == "octonet" and spec.dataset.options.get("activities") is not None:
+                from octosense.datasets.builtin.octonet.build import _request_activities
+                from octosense.datasets.builtin.octonet.ingest.labels import activity_label_mapping
+
+                activities = _request_activities(spec.dataset.options)
+                if activities is not None:
+                    labels = tuple(activity_label_mapping(activities))
+            if labels:
+                num_classes = spec.model.overrides.get("num_classes")
+                if num_classes is not None and num_classes != len(labels):
+                    raise ValueError(
+                        f"model.overrides.num_classes={num_classes!r} does not match "
+                        f"the {len(labels)} classes in task {ds_task!r} for dataset {dataset_id!r}."
+                    )
+                spec.model.overrides["num_classes"] = len(labels)
+    else:
+        if spec.task is None and spec.dataset.task is not None:
+            spec.task = spec.dataset.task
+            spec.dataset.task = None
 
 
 def require_canonical_preset_id(preset_id: str) -> str:
@@ -115,9 +162,7 @@ def require_canonical_preset_id(preset_id: str) -> str:
     if not canonical_preset_id:
         raise ValueError("preset_id must be a non-empty canonical id")
     if canonical_preset_id.endswith((".yaml", ".yml")):
-        raise ValueError(
-            f"preset_id must be a canonical id, not a sidecar path: {preset_id!r}"
-        )
+        raise ValueError(f"preset_id must be a canonical id, not a sidecar path: {preset_id!r}")
     parts = PurePosixPath(canonical_preset_id).parts
     if (
         not parts
@@ -163,14 +208,31 @@ def _resolve_transform_references(
         transform.steps = _lower_preset_steps(spec, context=context)
         transform.preset_id = None
         transform.params = {}
-        return
-    transform.steps = [
-        TransformStepSpec(
-            operator_id=step.operator_id,
-            params=dict(step.params),
-        )
-        for step in transform.steps
-    ]
+    else:
+        transform.steps = [
+            TransformStepSpec(
+                operator_id=step.operator_id,
+                params=dict(step.params),
+            )
+            for step in transform.steps
+        ]
+    _auto_bind_auto_align_steps(spec, context=context)
+
+
+def _auto_bind_auto_align_steps(
+    spec: BenchmarkSpec,
+    *,
+    context: ReferenceResolverContext | None,
+) -> None:
+    contract_cache: dict[str, Any] | None = None
+    for step in spec.transform.steps:
+        if step.operator_id != "AutoAlign":
+            continue
+        if step.params.get("model_or_contract") is not None:
+            continue
+        if contract_cache is None:
+            contract_cache = _resolve_model_input_contract(spec, context=context)
+        step.params["model_or_contract"] = dict(contract_cache)
 
 
 def _lower_preset_steps(
@@ -233,11 +295,13 @@ def _resolve_preset_variant_id(
         raise ValueError(
             "Cannot resolve transform preset "
             f"{preset.preset_id!r} for model {spec.model.model_id!r}: "
-            f"no preset variant matches model input contract axes={tuple(contract.get('axes', ()))!r}, "
+            "no preset variant matches model input contract "
+            f"axes={tuple(contract.get('axes', ()))!r}, "
             f"dtype_kind={contract.get('dtype_kind')!r}, layout={contract.get('layout')!r}."
         )
     raise ValueError(
-        f"Cannot resolve transform preset {preset.preset_id!r}: ambiguous contract match {candidates!r} "
+        f"Cannot resolve transform preset {preset.preset_id!r}: "
+        f"ambiguous contract match {candidates!r} "
         f"for model {spec.model.model_id!r}."
     )
 
@@ -247,11 +311,14 @@ def _resolve_model_input_contract(
     *,
     context: ReferenceResolverContext | None,
 ) -> dict[str, Any]:
-    if context is None or context.resolve_model_input_contract is None:
-        raise ValueError(
-            f"Model {spec.model.model_id!r} requires an injected input-contract resolver during resolution"
-        )
-    payload = context.resolve_model_input_contract(spec)
+    if context is not None and context.resolve_model_input_contract is not None:
+        payload = context.resolve_model_input_contract(spec)
+    else:
+        from octosense.models import defer
+
+        payload = defer(
+            spec.model.model_id, weights_id=spec.model.weights_id, **spec.model.overrides
+        ).get_input_contract().to_dict()
     return _mapping(payload, field_name="model_input_contract")
 
 
@@ -303,7 +370,8 @@ def resolved_variant_steps(
         operator_id = str(resolved.get("operator_id", "") or "").strip()
         if not operator_id:
             raise ValueError(
-                f"Preset {spec.preset_id!r} variant {variant_id!r} contains a step without operator_id"
+                f"Preset {spec.preset_id!r} variant {variant_id!r} "
+                "contains a step without operator_id"
             )
         resolved["operator_id"] = operator_id
         resolved_steps.append(resolved)
@@ -407,16 +475,16 @@ def _strip_optional(value: str | None) -> str | None:
     return stripped if stripped else None
 
 
-def _resolve_benchmark_protocol(spec: BenchmarkSpec) -> dict[str, Any]:
-    task_spec = load_task(spec.task.task_id)
-    return resolve_runtime_protocol_payload(
-        _mapping(spec.protocol, field_name="protocol"),
-        task_kind=task_spec.kind,
-        primary_metric=str(task_spec.output_schema.primary_metric),
-        target_fields=tuple(str(field) for field in task_spec.target_schema.fields),
-        execution_adapter=canonical_execution_adapter_for_task_kind(task_spec.kind),
-        field_path="BenchmarkSpec.protocol",
-    )
+def _validate_protocol(spec: BenchmarkSpec) -> None:
+    if spec.task is None:
+        raise ValueError("BenchmarkSpec.task is required")
+    load_task(spec.task)
+    retired_fields = {
+        "artifact_groups", "execution_adapter", "metric_keys", "pair_recipe", "prediction_key",
+        "target_key",
+    }
+    if retired := retired_fields.intersection(spec.protocol):
+        raise ValueError(f"BenchmarkSpec.protocol contains retired fields: {sorted(retired)}")
 
 
 def _mapping(value: object, *, field_name: str) -> dict[str, Any]:
@@ -430,8 +498,7 @@ def _mapping(value: object, *, field_name: str) -> dict[str, Any]:
 def _mapping_of_mappings(value: object, *, field_name: str) -> dict[str, dict[str, Any]]:
     parent = _mapping(value, field_name=field_name)
     return {
-        name: _mapping(child, field_name=f"{field_name}.{name}")
-        for name, child in parent.items()
+        name: _mapping(child, field_name=f"{field_name}.{name}") for name, child in parent.items()
     }
 
 
@@ -441,16 +508,17 @@ def _mapping_list(value: object, *, field_name: str) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise TypeError(f"{field_name} must be a list")
     return [
-        _mapping(entry, field_name=f"{field_name}[{index}]")
-        for index, entry in enumerate(value)
+        _mapping(entry, field_name=f"{field_name}[{index}]") for index, entry in enumerate(value)
     ]
 
 
-@lru_cache(maxsize=None)
+@cache
 def _cached_load_preset_spec(preset_id: str) -> _PresetSpec:
     spec_path = _resolve_transform_preset_path(preset_id)
     payload = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
-    return _PresetSpec.from_dict(_coerce_preset_payload(payload, preset_id=preset_id, spec_path=spec_path))
+    return _PresetSpec.from_dict(
+        _coerce_preset_payload(payload, preset_id=preset_id, spec_path=spec_path)
+    )
 
 
 def _resolve_transform_preset_path(preset_id: str) -> Path:
@@ -468,9 +536,7 @@ def _coerce_preset_payload(
         return {}
     if not isinstance(payload, Mapping):
         location = f" sidecar {spec_path}" if spec_path is not None else ""
-        raise TypeError(
-            f"Transform preset{location} for {preset_id!r} must decode to a mapping"
-        )
+        raise TypeError(f"Transform preset{location} for {preset_id!r} must decode to a mapping")
     return {str(key): value for key, value in payload.items()}
 
 

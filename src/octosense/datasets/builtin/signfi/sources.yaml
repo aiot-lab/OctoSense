@@ -1,0 +1,31 @@
+schema_version: 1
+dataset_id: signfi
+sources:
+  home_276:
+    kind: http
+    url: https://wm1693.box.com/index.php?rm=box_download_shared_file&shared_name=mmikgi9ubkg7vnwaztplnxudh8sgj1np&file_id=f_266438803671
+    filename: dataset_home_276.mat
+    size: 1368554868
+    sha1: f18b85342aeea95c614c106a8ee9a6eace28b910
+    source_url: https://wm1693.box.com/s/mmikgi9ubkg7vnwaztplnxudh8sgj1np
+  lab_276_dl:
+    kind: http
+    url: https://wm1693.box.com/index.php?rm=box_download_shared_file&shared_name=z9vsrn3998n4xyzkpqtj89yclk28eatp&file_id=f_266454019343
+    filename: dataset_lab_276_dl.mat
+    size: 1437532247
+    sha1: b50904ee8a781016b04ccde753467908523cd386
+    source_url: https://wm1693.box.com/s/z9vsrn3998n4xyzkpqtj89yclk28eatp
+  lab_276_ul:
+    kind: http
+    url: https://wm1693.box.com/index.php?rm=box_download_shared_file&shared_name=5hr4u7lsj10c329oibp8fjv95i524tnl&file_id=f_266455373893
+    filename: dataset_lab_276_ul.mat
+    size: 1330678635
+    sha1: 70afeca87f1714f07dec311acce46cdfa97e33e7
+    source_url: https://wm1693.box.com/s/5hr4u7lsj10c329oibp8fjv95i524tnl
+  lab_150:
+    kind: http
+    url: https://wm1693.box.com/index.php?rm=box_download_shared_file&shared_name=kidoq54rv93ysojgzv7xjqixyzwir7lq&file_id=f_266449994010
+    filename: dataset_lab_150.mat
+    size: 1928348843
+    sha1: 08a34b2e917df99529dfeeb8749fc56f0cbdd251
+    source_url: https://wm1693.box.com/s/kidoq54rv93ysojgzv7xjqixyzwir7lq

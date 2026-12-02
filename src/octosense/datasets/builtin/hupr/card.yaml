@@ -1,40 +1,44 @@
+schema_version: 1
 dataset_id: hupr
 display_name: HuPR
-modalities:
-  - mmwave
-supported_variants:
-  - default
-access:
-  kind: manual_only
-  public_urls:
-    - https://github.com/robert80203/HuPR-A-Benchmark-for-Human-Pose-Estimation-Using-Millimeter-Wave-Radar
-    - https://arxiv.org/abs/2210.12564
-  note: >-
-    HuPR code and paper are public. The released benchmark assets are packaged
-    around the official repository workflow, so OctoSense records the public
-    sources but does not automate repository-specific dataset preparation.
-license:
-  name: ""
-  spdx_id:
-  source_url:
-  redistribution_allowed: false
-  note: ""
-download:
-  allow_automated_download: false
-  requires_explicit_opt_in: true
-  supported_parts: []
-  note: ""
 paper:
   title: "HuPR: A Benchmark for Human Pose Estimation Using Millimeter Wave Radar"
   url: https://openaccess.thecvf.com/content/WACV2023/html/Lee_HuPR_A_Benchmark_for_Human_Pose_Estimation_Using_Millimeter_Wave_WACV_2023_paper.html
   authors:
-    - Shih-Po Lee
-    - Niraj Prakash Kini
-    - Wen-Hsiao Peng
-    - Ching-Wen Ma
-    - Jenq-Neng Hwang
+  - Shih-Po Lee
+  - Niraj Prakash Kini
+  - Wen-Hsiao Peng
+  - Ching-Wen Ma
+  - Jenq-Neng Hwang
   citation_text: >-
     Lee, S.-P., Kini, N. P., Peng, W.-H., Ma, C.-W., and Hwang, J.-N. HuPR: A
     Benchmark for Human Pose Estimation Using Millimeter Wave Radar. IEEE/CVF WACV, 2023.
+license:
+  name: Unspecified
+  spdx_id: null
+  source_url: https://huggingface.co/datasets/nirajpkini/HuPR
+  redistribution_allowed: false
+access:
+  kind: application_required
+  release_url: https://huggingface.co/datasets/nirajpkini/HuPR
+  application_url: https://github.com/robert80203/HuPR-A-Benchmark-for-Human-Pose-Estimation-Using-Millimeter-Wave-Radar#preparation
 storage:
   default_root_subdir: hupr
+modalities:
+  mmwave:
+    representations:
+      raw_adc: {}
+      radar_map: {}
+variants:
+  full:
+    description: Complete HuPR release with paired horizontal and vertical IWR1843 raw ADC captures, precomputed complex64 radar maps, and official HRNet pose annotations.
+    sources:
+      mmwave/raw_adc:
+      - hf_release
+      mmwave/radar_map:
+      - hf_release
+default:
+  variant: full
+  modality: mmwave
+  representation: raw_adc
+  task: human-pose

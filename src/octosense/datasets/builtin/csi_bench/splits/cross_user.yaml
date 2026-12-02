@@ -1,0 +1,7 @@
+description: Official CSI-Bench cross-user evaluation split (train_id, val_id, test_cross_user) for Multitask tasks.
+strategy: manifest
+file: cross_user.parquet
+splits:
+- train
+- val
+- test

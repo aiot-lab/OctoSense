@@ -1,0 +1,51 @@
+schema_version: 1
+dataset_id: widargait
+sources:
+  raw_20190627:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190627.zip&dl=1
+    filename: 20190627.zip
+    size: 2501400915
+    date: '20190627'
+  raw_20190706_sup:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190706_sup.zip&dl=1
+    filename: 20190706_sup.zip
+    size: 383212741
+    date: '20190706'
+  raw_20190706:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190706.zip&dl=1
+    filename: 20190706.zip
+    size: 1163924767
+    date: '20190706'
+  raw_20190707_sup:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190707_sup.zip&dl=1
+    filename: 20190707_sup.zip
+    size: 379734476
+    date: '20190707'
+  raw_20190707:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190707.zip&dl=1
+    filename: 20190707.zip
+    size: 1177946155
+    date: '20190707'
+  raw_20190713:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190713.zip&dl=1
+    filename: 20190713.zip
+    size: 3404872717
+    date: '20190713'
+  raw_20190718:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190718.zip&dl=1
+    filename: 20190718.zip
+    size: 1178359555
+    date: '20190718'
+  raw_20190719:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FGait_Dataset%2FCSI_Gait%2F20190719.zip&dl=1
+    filename: 20190719.zip
+    size: 1843205751
+    date: '20190719'

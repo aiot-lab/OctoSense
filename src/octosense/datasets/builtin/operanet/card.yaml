@@ -1,0 +1,53 @@
+schema_version: 1
+dataset_id: operanet
+display_name: OPERAnet
+paper:
+  title: OPERAnet, a multimodal activity recognition dataset acquired from radio frequency and
+    vision-based sensors
+  url: https://doi.org/10.1038/s41597-022-01573-2
+  authors:
+  - Mohammud J. Bocus
+  - Wenda Li
+  - Shelly Vishwakarma
+  - Roget Kou
+  - Chong Tang
+  - Karl Woodbridge
+  - Ian Craddock
+  - Ryan McConville
+  - Raul Santos-Rodriguez
+  - Kevin Chetty
+  - Robert Piechocki
+  citation_text: Bocus, M. J., et al. OPERAnet, a multimodal activity recognition dataset acquired
+    from radio frequency and vision-based sensors. Scientific Data 9, 474 (2022).
+license:
+  name: CC0 1.0
+  spdx_id: CC0-1.0
+  source_url: https://figshare.com/collections/_/5551209
+  redistribution_allowed: true
+access:
+  kind: public_download
+  release_url: https://figshare.com/collections/_/5551209
+storage:
+  default_root_subdir: operanet
+modalities:
+  uwb:
+    representations:
+      raw_cir: {}
+  wifi:
+    representations:
+      raw_csi: {}
+variants:
+  full:
+    description: Complete public OPERAnet Figshare release across both UWB CIR systems (uwb1, uwb2) and both Wi-Fi CSI systems (wificsi1, wificsi2).
+    sources:
+      uwb/raw_cir:
+      - uwb1
+      - uwb2
+      wifi/raw_csi:
+      - wificsi1
+      - wificsi2
+default:
+  variant: full
+  modality: uwb
+  representation: raw_cir
+  task: activity

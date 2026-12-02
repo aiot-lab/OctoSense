@@ -1,7 +1,0 @@
-variant: breathing-detection
-variant_key: breathing-detection
-modality: wifi
-paths:
-  metadata_csv: metadata/sample_metadata.csv
-  label_mapping: metadata/label_mapping.json
-  splits_dir: splits

@@ -1,0 +1,7 @@
+schema_version: 1
+dataset_id: falldar
+sources:
+  falldar_part:
+    kind: manual
+    url: https://www.sdp8.org/Dataset?id=dfe4621e-4774-4ef4-b064-e4a082c12335
+    filename: FallDar-part.zip

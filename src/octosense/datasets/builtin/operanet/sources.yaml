@@ -1,0 +1,27 @@
+schema_version: 1
+dataset_id: operanet
+sources:
+  uwb1:
+    kind: http_archive
+    url: https://ndownloader.figshare.com/files/30686474
+    filename: uwb1.zip
+    size: 2908466535
+    md5: 41cb357326a9b2911dcb5801aa6c483f
+  uwb2:
+    kind: http_archive
+    url: https://ndownloader.figshare.com/files/30686552
+    filename: uwb2.zip
+    size: 2091091120
+    md5: cf794dbaf7fb31629c9f9888571177f2
+  wificsi1:
+    kind: http_archive
+    url: https://ndownloader.figshare.com/files/30689729
+    filename: wificsi1.zip
+    size: 36490626012
+    md5: 0bd15bc2577c6479a6fa6aaaea89087b
+  wificsi2:
+    kind: http_archive
+    url: https://ndownloader.figshare.com/files/30694595
+    filename: wificsi2.zip
+    size: 34352781492
+    md5: 1eee5528687b42f5e866c232a68bb411

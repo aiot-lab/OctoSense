@@ -1,0 +1,90 @@
+{
+  "pair_key": "widargait_rfnet",
+  "dataset": "widargait",
+  "modality": "wifi",
+  "task_kind": "classification",
+  "split": {
+    "name": "widargait_60_10_30",
+    "variant": "full",
+    "representation": "raw_csi",
+    "scheme": "random",
+    "task": "gait-identification",
+    "task_id": "gait/identification",
+    "seed": 41,
+    "ratios": [
+      0.6,
+      0.1,
+      0.3
+    ],
+    "num_classes": 11
+  },
+  "seed": 41,
+  "epochs": 100,
+  "batch_size": 32,
+  "optimizer": "AdamW",
+  "lr": 0.001,
+  "weight_decay": 0.004,
+  "optimizer_params": {
+    "betas": [
+      0.9,
+      0.99
+    ]
+  },
+  "scheduler": "warmup_cosine",
+  "scheduler_params": {
+    "warmup_epochs": 10,
+    "total_epochs": 100,
+    "step": "per_epoch",
+    "cosine_horizon": "total"
+  },
+  "loss": "cross_entropy",
+  "loss_params": {
+    "label_smoothing": 0.1
+  },
+  "early_stopping": {
+    "monitor": "val_loss",
+    "mode": "min",
+    "patience": 10
+  },
+  "checkpoint": "best",
+  "drop_last": true,
+  "primary_metric": "accuracy",
+  "primary_metric_split": "test",
+  "input_shape": [
+    3000,
+    180
+  ],
+  "with_model": {
+    "id": "rfnet",
+    "overrides": {
+      "input_shape": [
+        3000,
+        180
+      ],
+      "num_classes": 11,
+      "recurrent_batch_first": false
+    }
+  },
+  "reference_model": {
+    "module": "rfcrate_rfnet",
+    "factory": "build_rfnet_classifier",
+    "kwargs": {
+      "input_shape": [
+        3000,
+        180
+      ],
+      "num_classes": 11
+    }
+  },
+  "state_dict_prefix": "",
+  "paper": {
+    "first_batch_wo": 2.64,
+    "first_batch_w": 2.46,
+    "epoch_wo": 361.3,
+    "epoch_w": 361.56,
+    "mem_wo": 19.64,
+    "mem_w": 19.64,
+    "lloc_wo": 87,
+    "lloc_w": 12
+  }
+}

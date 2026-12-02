@@ -1,392 +1,726 @@
-"""Ingest owner for the HuPR builtin dataset."""
+"""Official IWR1843 raw ADC decoding and pose dataset readers for HuPR."""
 
 from __future__ import annotations
 
+import json
+import os
 import pickle
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
 
-from octosense.datasets.base import resolve_dataset_root, resolve_declared_variant
-from octosense.datasets.catalog import (
-    DatasetCard,
-    get_dataset_card,
-    get_dataset_schema_fields,
-)
-from octosense.datasets.core.schema import DatasetMetadata
-from octosense.io.readers import load as load_reader
+from octosense.datasets.catalog import get_dataset_binding_payload
+from octosense.datasets.core.schema import builtin_dataset_metadata
+from octosense.io.semantics.metadata import SignalMetadata
+from octosense.io.semantics.schema import AxisSchema
 from octosense.io.tensor import RadioTensor
 
+DEFAULT_NUM_RX = 4
+DEFAULT_NUM_LANES = 2
+DEFAULT_NUM_ADC_SAMPLES = 256
+DEFAULT_NUM_CHIRPS_PER_FRAME = 64 * 3
 
-def _hupr_card() -> DatasetCard:
-    return get_dataset_card("hupr")
+DEFAULT_RANGE_BINS = 64
+DEFAULT_AZIMUTH_BINS = 64
+DEFAULT_ELEVATION_BINS = 8
+_EXPECTED_MAP_SHAPE = (DEFAULT_RANGE_BINS, DEFAULT_AZIMUTH_BINS, DEFAULT_ELEVATION_BINS)
 
+VIEW_NAMES = ("hori", "vert")
+VIEW_TO_INDEX = {name: index for index, name in enumerate(VIEW_NAMES)}
 
-def _hupr_schema_fields() -> dict[str, object]:
-    return dict(get_dataset_schema_fields("hupr"))
-
-
-def _hupr_rf_profile() -> dict[str, object]:
-    payload = _hupr_schema_fields().get("rf_profile")
-    if not isinstance(payload, dict):
-        raise ValueError("HuPR schema.yaml must define mapping field 'rf_profile'")
-    return dict(payload)
-
-
-def _hupr_signal_profile() -> dict[str, object]:
-    payload = _hupr_schema_fields().get("signal_profile")
-    if not isinstance(payload, dict):
-        raise ValueError("HuPR schema.yaml must define mapping field 'signal_profile'")
-    return dict(payload)
-
-
-def _hupr_label_semantics() -> dict[str, object]:
-    payload = _hupr_schema_fields().get("label_semantics")
-    if not isinstance(payload, dict):
-        raise ValueError("HuPR schema.yaml must define mapping field 'label_semantics'")
-    return dict(payload)
+_ADC_FRAME_BYTES = (
+    DEFAULT_NUM_CHIRPS_PER_FRAME
+    * DEFAULT_NUM_RX
+    * DEFAULT_NUM_ADC_SAMPLES
+    * 2
+    * np.dtype("<i2").itemsize
+)
 
 
-def _require_string(payload: dict[str, object], key: str, *, owner: str) -> str:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define non-empty field '{key}'")
-    return str(value)
-
-
-def _require_float(payload: dict[str, object], key: str, *, owner: str) -> float:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define numeric field '{key}'")
-    return float(value)
-
-
-def _hupr_declared_concrete_target_layout() -> dict[str, object]:
-    payload = _hupr_label_semantics().get("target_schema")
-    if not isinstance(payload, dict):
-        raise ValueError("HuPR schema.yaml label_semantics.target_schema must be a mapping")
-    return dict(payload)
-
-
-def _hupr_resolved_variant(variant: str | None) -> str:
-    return resolve_declared_variant(
-        variant,
-        supported_variants=list(_hupr_card().supported_variants or tuple(_hupr_card().variants)),
-        owner="HuPR",
-    )
-
-
-def _hupr_variant_payload(variant: str) -> dict[str, object]:
-    payload = _hupr_card().variants.get(variant)
-    if not isinstance(payload, dict):
-        available = ", ".join(sorted(_hupr_card().variants))
-        raise ValueError(f"Unsupported HuPR variant '{variant}'. Available variants: {available}")
-    return payload
-
-
-def _hupr_coord_units() -> dict[str, str]:
-    payload = _hupr_signal_profile().get("coord_units")
-    if not isinstance(payload, dict):
-        raise ValueError("HuPR schema.yaml signal_profile.coord_units must be a mapping")
-    return {str(axis): str(unit) for axis, unit in payload.items()}
-
-
-def _hupr_required_path(variant: str, key: str) -> str:
-    payload = _hupr_variant_payload(variant).get("paths", {})
-    if not isinstance(payload, dict):
-        raise ValueError(f"HuPR variant '{variant}' is missing paths.{key}")
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"HuPR variant '{variant}' is missing paths.{key}")
-    return str(value)
-
-
-def _hupr_required_payload_key(variant: str, key: str) -> str:
-    payload = _hupr_variant_payload(variant).get("payload_keys", {})
-    if not isinstance(payload, dict):
-        raise ValueError(f"HuPR variant '{variant}' is missing payload_keys.{key}")
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"HuPR variant '{variant}' is missing payload_keys.{key}")
-    return str(value)
-
-
-def _hupr_required_target_key(variant: str, key: str) -> str:
-    payload = _hupr_variant_payload(variant).get("target_keys", {})
-    if not isinstance(payload, dict):
-        raise ValueError(f"HuPR variant '{variant}' is missing target_keys.{key}")
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"HuPR variant '{variant}' is missing target_keys.{key}")
-    return str(value)
-
-
-HUPR_CENTER_FREQ = _require_float(_hupr_rf_profile(), "center_freq_hz", owner="HuPR schema.yaml rf_profile")
-HUPR_BANDWIDTH = _require_float(_hupr_rf_profile(), "bandwidth_hz", owner="HuPR schema.yaml rf_profile")
-
-
-def _hupr_require_series(
-    payload: dict[str, Any],
+def infer_num_frames(
+    bin_path: str | Path,
     *,
-    key: str,
-    file_path: Path,
-) -> list[Any]:
-    series = payload.get(key)
-    if not isinstance(series, list):
-        raise ValueError(
-            f"HuPR payload field {key!r} in {file_path} must be a list, got {type(series)!r}"
-        )
-    return series
-
-
-def _hupr_indexable_sample_count(
-    payload: dict[str, Any],
-    *,
-    file_path: Path,
-    variant: str,
+    num_rx: int = DEFAULT_NUM_RX,
+    num_adc_samples: int = DEFAULT_NUM_ADC_SAMPLES,
+    num_chirps_per_frame: int = DEFAULT_NUM_CHIRPS_PER_FRAME,
 ) -> int:
-    horizontal_series = _hupr_require_series(
-        payload,
-        key=_hupr_required_payload_key(variant, "horizontal"),
-        file_path=file_path,
+    """Compute the number of complete HuPR frames from the ADC file size.
+
+    Args:
+        bin_path (str | Path): Path to the binary ADC capture.
+        num_rx (int): Number of receiver channels.
+        num_adc_samples (int): ADC samples per chirp and receiver.
+        num_chirps_per_frame (int): Chirps contained in each acquisition frame.
+
+    Raises:
+        ValueError: The file size does not contain whole chirps or whole frames.
+    """
+    ints_per_chirp = num_adc_samples * num_rx * 2
+    total_int16 = Path(bin_path).stat().st_size // np.dtype(np.int16).itemsize
+    if total_int16 % ints_per_chirp != 0:
+        raise ValueError(f"{bin_path} is not aligned to full chirps")
+    total_chirps = total_int16 // ints_per_chirp
+    if total_chirps % num_chirps_per_frame != 0:
+        raise ValueError(f"{bin_path} is not aligned to full HuPR frames")
+    return total_chirps // num_chirps_per_frame
+
+
+def decode_iwr1843_adc(
+    bin_path: str | Path,
+    *,
+    num_rx: int = DEFAULT_NUM_RX,
+    num_lanes: int = DEFAULT_NUM_LANES,
+    num_adc_samples: int = DEFAULT_NUM_ADC_SAMPLES,
+) -> np.ndarray:
+    """Decode the complete IWR1843 ADC capture into complex receiver-chirp-sample values.
+
+    Args:
+        bin_path (str | Path): Path to the binary ADC capture.
+        num_rx (int): Number of receiver channels.
+        num_lanes (int): LVDS lane count used to reconstruct interleaved ADC values.
+        num_adc_samples (int): ADC samples per chirp and receiver.
+
+    Returns:
+        numpy.ndarray: Complex64 values with axes ``(rx, chirp, adc)``.
+
+    Raises:
+        ValueError: The source byte count is not aligned to complete chirps.
+    """
+    ints_per_chirp = num_adc_samples * num_rx * 2
+    total_int16 = Path(bin_path).stat().st_size // np.dtype(np.int16).itemsize
+    if total_int16 % ints_per_chirp != 0:
+        raise ValueError(f"{bin_path} is not aligned to full chirps")
+    chirps_per_scene = total_int16 // ints_per_chirp
+    return decode_iwr1843_adc_segment(
+        bin_path,
+        chirp_start=0,
+        chirp_count=chirps_per_scene,
+        num_rx=num_rx,
+        num_lanes=num_lanes,
+        num_adc_samples=num_adc_samples,
     )
-    vertical_series = _hupr_require_series(
-        payload,
-        key=_hupr_required_payload_key(variant, "vertical"),
-        file_path=file_path,
+
+
+def decode_iwr1843_adc_segment(
+    bin_path: str | Path,
+    *,
+    chirp_start: int,
+    chirp_count: int,
+    num_rx: int = DEFAULT_NUM_RX,
+    num_lanes: int = DEFAULT_NUM_LANES,
+    num_adc_samples: int = DEFAULT_NUM_ADC_SAMPLES,
+) -> np.ndarray:
+    """Read a contiguous chirp range and reconstruct complex ADC values from LVDS interleaving.
+
+    The implementation follows the four-receiver, two-lane IWR1843 layout.
+
+    Args:
+        bin_path (str | Path): Path to the binary ADC capture.
+        chirp_start (int): Zero-based index of the first chirp to decode.
+        chirp_count (int): Number of consecutive chirps to decode.
+        num_rx (int): Number of receiver channels.
+        num_lanes (int): LVDS lane count used to reconstruct interleaved ADC values.
+        num_adc_samples (int): ADC samples per chirp and receiver.
+
+    Returns:
+        numpy.ndarray: Complex64 values with shape
+        ``(num_rx, chirp_count, num_adc_samples)``.
+
+    Raises:
+        ValueError: The requested range cannot be read in full or reshaped to the layout.
+    """
+    ints_per_chirp = num_adc_samples * num_rx * 2
+    byte_offset = int(chirp_start * ints_per_chirp * np.dtype(np.int16).itemsize)
+    adc_data = np.fromfile(
+        bin_path,
+        dtype=np.int16,
+        count=int(chirp_count * ints_per_chirp),
+        offset=byte_offset,
     )
-    labels = _hupr_require_series(
-        payload,
-        key=_hupr_required_payload_key(variant, "labels"),
-        file_path=file_path,
-    )
-    if len(horizontal_series) != len(vertical_series):
+    if adc_data.size != chirp_count * ints_per_chirp:
         raise ValueError(
-            "HuPR horizontal/vertical radar series length mismatch during indexing: "
-            f"{file_path} has horizontal_count={len(horizontal_series)} "
-            f"and vertical_count={len(vertical_series)}"
+            f"Expected {chirp_count * ints_per_chirp} int16 "
+            f"values from {bin_path}, got {adc_data.size}"
         )
-    if len(labels) < len(horizontal_series):
+    lanes = adc_data.reshape(-1, num_lanes * 2).astype(np.float32)
+    lvds0 = np.ascontiguousarray(lanes[:, :num_lanes]).reshape(-1)
+    lvds1 = np.ascontiguousarray(lanes[:, num_lanes : num_lanes * 2]).reshape(-1)
+    iq = (lvds0 + 1j * lvds1).astype(np.complex64)
+    return np.ascontiguousarray(iq.reshape(chirp_count, num_rx, num_adc_samples).transpose(1, 0, 2))
+
+
+_ANNOTATION_CAPTURE_INDEX_PATH = (
+    Path(__file__).resolve().parent / "sources" / "annotation_capture_index.json"
+)
+
+
+def _load_annotation_capture_index() -> dict[str, list[int]]:
+    """Return upstream HuPR positional capture ordering for hrnet_annot_{train,val,test}.json."""
+    payload = json.loads(_ANNOTATION_CAPTURE_INDEX_PATH.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not payload:
         raise ValueError(
-            "HuPR labels do not cover all indexed radar samples: "
-            f"{file_path} has sample_count={len(horizontal_series)} and labels_count={len(labels)}"
+            f"HuPR annotation capture index must be a non-empty JSON object: "
+            f"{_ANNOTATION_CAPTURE_INDEX_PATH}"
         )
-    return len(horizontal_series)
+    index: dict[str, list[int]] = {}
+    seen_scenes: set[int] = set()
+    for group_name, raw_ids in payload.items():
+        name = str(group_name).strip()
+        if not name or not isinstance(raw_ids, list) or not raw_ids:
+            raise ValueError(
+                f"HuPR annotation capture index entry {group_name!r} must be a non-empty list"
+            )
+        scene_ids: list[int] = []
+        for raw_id in raw_ids:
+            if type(raw_id) is not int or raw_id < 0:
+                raise ValueError(
+                    f"HuPR annotation capture ID must be a non-negative int: {raw_id!r}"
+                )
+            if raw_id in seen_scenes:
+                raise ValueError(f"Duplicate HuPR annotation capture ID: {raw_id}")
+            seen_scenes.add(raw_id)
+            scene_ids.append(raw_id)
+        index[name] = scene_ids
+    return index
 
 
-@dataclass(frozen=True)
-class HuPRSample:
-    file_path: str
-    index: int
+def _load_official_capture_splits() -> dict[str, list[int]]:
+    payload = get_dataset_binding_payload(
+        "hupr",
+        binding_kind="split_scheme",
+        binding_id="official",
+    )
+    assign = payload.get("assign")
+    if not isinstance(assign, list) or not assign:
+        raise ValueError("Official HuPR split spec must define a non-empty 'assign' list")
+    splits: dict[str, list[int]] = {}
+    seen_scenes: set[int] = set()
+    for rule in assign:
+        if not isinstance(rule, dict):
+            raise ValueError(f"Official HuPR split rule must be a mapping: {rule!r}")
+        split_name = str(rule.get("split") or "").strip()
+        where = rule.get("where")
+        raw_ids = where.get("scene_id") if isinstance(where, dict) else None
+        if not split_name or not isinstance(raw_ids, list):
+            raise ValueError(
+                f"Official HuPR split {split_name!r} must declare a where.scene_id list"
+            )
+        if split_name in splits:
+            raise ValueError(f"Duplicate HuPR official split rule: {split_name!r}")
+        scene_ids: list[int] = []
+        for raw_id in raw_ids:
+            if type(raw_id) is not int or raw_id < 0:
+                raise ValueError(f"Official HuPR capture ID must be a non-negative int: {raw_id!r}")
+            if raw_id in seen_scenes:
+                raise ValueError(f"Duplicate HuPR official capture ID: {raw_id}")
+            seen_scenes.add(raw_id)
+            scene_ids.append(raw_id)
+        splits[split_name] = scene_ids
+    return splits
 
-    def sample_id(self) -> str:
-        return f"{Path(self.file_path).name}#idx={self.index}"
 
+class HuPRRawPoseDataset:
+    """Index labeled ADC frames without generating intermediate radar maps.
 
-@dataclass(frozen=True)
-class HuPRDecodedSample:
-    label_payload: Any
+    Args:
+        root (str | Path): Extracted release root containing captures and annotations.
+        variant (str): Declared dataset variant name.
+        representation (str): Declared signal representation name.
+        task (str): Declared task binding name.
 
-
-class HuPRDataset(Dataset[tuple[RadioTensor, dict[str, torch.Tensor]]]):
-    """HuPR dataset exposing radar maps plus pose targets."""
+    Each item contains both radar orientations and the official 14 image-space
+    joints. The bounding box is converted from corner coordinates to xywh,
+    following the authors' ``datasets/base.py`` annotation conversion.
+    """
 
     def __init__(
         self,
-        dataset_path: str | Path | None = None,
+        root: str | Path,
         *,
-        variant: str | None = None,
-        file_indexes: list[int] | None = None,
-        task_binding: str | None = None,
-        task_kind: str | None = None,
-        target_kind: str | None = None,
-        target_schema: dict[str, object] | None = None,
+        variant: str = "full",
+        representation: str = "raw_adc",
+        task: str = "human-pose",
     ) -> None:
-        self.dataset_path = resolve_dataset_root("hupr", override=dataset_path)
-        self.variant = _hupr_resolved_variant(variant)
-        self.file_indexes = set(file_indexes or [])
-        self.task_binding = None if task_binding in {None, ""} else str(task_binding)
-        self.task_kind = (
-            str(task_kind)
-            if task_kind not in {None, ""}
-            else _require_string(
-                _hupr_label_semantics(),
-                "kind",
-                owner="HuPR schema.yaml label_semantics",
+        self.root = Path(root)
+        self.variant = variant
+        self.representation = representation
+        self.task = task
+
+        candidates = [
+            self.root,
+            self.root / "radar",
+            self.root / "HuPR",
+            self.root / "raw_data/iwr1843/HuPR",
+            self.root / "preprocessing/raw_data/iwr1843/HuPR",
+        ]
+        roots = [p for p in candidates if any(p.glob("single_*/hori/adc_data.bin"))]
+        if len(roots) != 1:
+            raise ValueError(
+                "Expected exactly one HuPR capture root with single_*/hori/adc_data.bin"
             )
-        )
-        self.target_kind = str(target_kind or "joints")
-        self._concrete_target_layout = (
-            dict(target_schema)
-            if isinstance(target_schema, dict)
-            else self.get_target_schema()
-        )
-        self.samples = self._index_samples()
-        if not self.samples:
-            raise ValueError("No HuPR samples matched the requested file indexes")
-        self._reader_id = _require_string(
-            _hupr_signal_profile(),
-            "reader_id",
-            owner="HuPR schema.yaml signal_profile",
-        )
-        self._signal_reader = load_reader(self._reader_id)
-        self._signal_capture_device = _require_string(
-            _hupr_signal_profile(),
-            "capture_device",
-            owner="HuPR schema.yaml signal_profile",
-        )
-        self._signal_modality = _require_string(
-            _hupr_signal_profile(),
-            "signal_modality",
-            owner="HuPR schema.yaml signal_profile",
-        )
-        self._dataset_metadata = DatasetMetadata(
+        capture_root = roots[0]
+        split_ids = _load_annotation_capture_index()
+        self.records: list[dict[str, Any]] = []
+        for split, scene_ids in split_ids.items():
+            annotation_candidates = [
+                self.root / "annotations" / f"hrnet_annot_{split}.json",
+                self.root / f"hrnet_annot_{split}.json",
+            ]
+            found = [path for path in annotation_candidates if path.is_file()]
+            if not found:
+                continue
+            if len(found) != 1:
+                raise ValueError(f"Ambiguous HuPR {split} annotations")
+            annotation_path = found[0]
+            groups = json.loads(annotation_path.read_text(encoding="utf-8"))
+            if not isinstance(groups, list) or len(groups) != len(scene_ids):
+                raise ValueError(f"{annotation_path}: expected {len(scene_ids)} capture groups")
+            for scene_id, blocks in zip(scene_ids, groups, strict=True):
+                directory = capture_root / f"single_{scene_id}"
+                adc_paths = [directory / view / "adc_data.bin" for view in VIEW_NAMES]
+                if not any(path.exists() for path in adc_paths):
+                    continue
+                if not all(path.is_file() for path in adc_paths):
+                    raise ValueError(
+                        f"{directory}: both horizontal and vertical ADC captures are required"
+                    )
+                if any(path.stat().st_size % _ADC_FRAME_BYTES for path in adc_paths):
+                    raise ValueError(f"{directory}: ADC payload must contain complete frames")
+                counts = [infer_num_frames(path) for path in adc_paths]
+                if counts[0] != counts[1] or counts[0] == 0:
+                    raise ValueError(f"{directory}: unequal or empty ADC frame counts")
+                seen: set[int] = set()
+                for block in blocks:
+                    frame = int(Path(block["image"]).stem)
+                    if frame in seen or not 0 <= frame < counts[0]:
+                        raise ValueError(
+                            f"{annotation_path}: duplicate or out-of-range frame {frame}"
+                        )
+                    seen.add(frame)
+                    joints = np.array(block["joints"], dtype=np.float32, copy=True)
+                    bbox = np.array(block["bbox"], dtype=np.float32, copy=True)
+                    if joints.shape != (14, 2) or bbox.shape != (4,):
+                        raise ValueError(
+                            f"{annotation_path}: expected 14x2 joints and four bbox corners"
+                        )
+                    if not np.isfinite(joints).all() or not np.isfinite(bbox).all():
+                        raise ValueError(f"{annotation_path}: non-finite pose annotation")
+                    if bbox[2] < bbox[0] or bbox[3] < bbox[1]:
+                        raise ValueError(f"{annotation_path}: inverted bounding box")
+                    bbox[2:] -= bbox[:2]
+                    self.records.append(
+                        {
+                            "scene_id": int(scene_id),
+                            "frame": frame,
+                            "paths": adc_paths,
+                            "annotation_path": annotation_path,
+                            "joints": joints,
+                            "bbox": bbox,
+                        }
+                    )
+        if not self.records:
+            raise ValueError(
+                "No paired HuPR ADC frames with official hrnet_annot annotations found"
+            )
+        self.dataset_metadata = builtin_dataset_metadata(
+            "hupr",
             name="HuPR",
-            sample_count=len(self.samples),
-            device_type=_require_string(
-                _hupr_signal_profile(),
-                "device_type",
-                owner="HuPR schema.yaml signal_profile",
-            ),
-            center_freq=HUPR_CENTER_FREQ,
-            bandwidth=HUPR_BANDWIDTH,
+            modalities=("mmwave",),
+            sample_count=len(self.records),
+            device_type="IWR1843Boost",
             extra={
-                "task": self.task_kind,
-                "task_binding": self.task_binding,
                 "variant": self.variant,
-                "target_kind": self.target_kind,
-                "dataset_target_layout": dict(self._concrete_target_layout),
+                "representation": self.representation,
+                "task": self.task,
+                "dataset_target_layout": {"joints": [14, 2], "bbox": [4]},
             },
-        )
-
-    def _index_samples(self) -> list[HuPRSample]:
-        radar_dir = self.dataset_path / _hupr_required_path(self.variant, "radar_dir")
-        if not radar_dir.exists():
-            raise FileNotFoundError(f"radar_maps not found at {radar_dir}")
-
-        samples: list[HuPRSample] = []
-        for radar_file in sorted(radar_dir.glob(_hupr_required_path(self.variant, "file_pattern"))):
-            if self.file_indexes:
-                try:
-                    file_idx = int(radar_file.stem.split("_")[-1])
-                except ValueError:
-                    continue
-                if file_idx not in self.file_indexes:
-                    continue
-            with open(radar_file, "rb") as f:
-                payload = pickle.load(f)
-            if not isinstance(payload, dict):
-                raise ValueError(
-                    f"HuPR pickle payload must be a mapping, got {type(payload)!r} in {radar_file}"
-                )
-            count = _hupr_indexable_sample_count(
-                payload,
-                file_path=radar_file,
-                variant=self.variant,
-            )
-            for index in range(count):
-                samples.append(HuPRSample(file_path=str(radar_file), index=index))
-        return samples
-
-    def _decode_sample(self, sample: HuPRSample) -> HuPRDecodedSample:
-        with open(sample.file_path, "rb") as f:
-            payload: dict[str, Any] = pickle.load(f)
-        labels_key = _hupr_required_payload_key(self.variant, "labels")
-        label = payload[labels_key][sample.index]
-        return HuPRDecodedSample(label_payload=label)
-
-    def _materialize_signal(self, sample: HuPRSample) -> RadioTensor:
-        signal = self._signal_reader.read(
-            sample.file_path,
-            sample_index=sample.index,
-            horizontal_key=_hupr_required_payload_key(self.variant, "horizontal"),
-            vertical_key=_hupr_required_payload_key(self.variant, "vertical"),
-            signal_modality=self._signal_modality,
-            capture_device=self._signal_capture_device,
-            center_freq_hz=HUPR_CENTER_FREQ,
-            bandwidth_hz=HUPR_BANDWIDTH,
-            coord_units=_hupr_coord_units(),
-            extra_metadata={
-                "dataset": "hupr",
-                "variant": self.variant,
-                "sample_id": sample.sample_id(),
-            },
-        )
-        return signal
-
-    def _materialize_target(self, decoded: HuPRDecodedSample) -> dict[str, torch.Tensor]:
-        label = decoded.label_payload
-        return {
-            "joints": torch.tensor(
-                np.asarray(label[_hupr_required_target_key(self.variant, "joints")]),
-                dtype=torch.float32,
-            ),
-            "bbox": torch.tensor(
-                np.asarray(label[_hupr_required_target_key(self.variant, "bbox")]),
-                dtype=torch.float32,
-            ),
-        }
-
-    def materialize_sample(self, sample: HuPRSample) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
-        decoded = self._decode_sample(sample)
-        return (
-            self._materialize_signal(sample),
-            self._materialize_target(decoded),
         )
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.records)
 
-    def __getitem__(self, idx: int) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
-        return self.materialize_sample(self.samples[idx])
+    def get_sample_id(self, index: int) -> str:
+        record = self.records[index]
+        return f"single_{record['scene_id']}/frame={record['frame']}"
 
-    def get_sample(self, idx: int) -> HuPRSample:
-        return self.samples[idx]
-
-    def get_sample_id(self, idx: int) -> str:
-        return self.samples[idx].sample_id()
-
-    def get_group_id(self, idx: int) -> str:
-        return str(Path(self.samples[idx].file_path).name)
+    def get_group_id(self, index: int) -> str:
+        record = self.records[index]
+        return f"single_{record['scene_id']}"
 
     def get_target_schema(self) -> dict[str, object]:
-        payload = getattr(self, "_concrete_target_layout", None)
-        if isinstance(payload, dict):
-            return dict(payload)
-        return _hupr_declared_concrete_target_layout()
+        return {"joints": [14, 2], "bbox": [4]}
 
     def metadata_rows(self) -> list[dict[str, object]]:
-        return [
+        """Return source identities and frame boundaries without decoding ADC."""
+        if hasattr(self, "_rows"):
+            return [dict(row) for row in self._rows]
+        self._rows: list[dict[str, object]] = [
             {
-                "sample_index": int(index),
-                "sample_id": sample.sample_id(),
-                "file_path": str(sample.file_path),
-                "file_name": str(Path(sample.file_path).name),
-                "file_index": int(sample.index),
+                "sample_id": f"single_{r['scene_id']}/frame={r['frame']}",
+                "scene_id": r["scene_id"],
+                "frame_index": r["frame"],
+                "horizontal_path": str(r["paths"][0]),
+                "vertical_path": str(r["paths"][1]),
             }
-            for index, sample in enumerate(self.samples)
+            for r in self.records
         ]
+        return [dict(row) for row in self._rows]
 
-    def sample_describe_tree(self):
-        sample, _ = self[0]
-        return sample.describe_tree().with_name("sample")
+    def sample_describe_tree(self) -> dict[str, object]:
+        """Return metadata-only sample schema without reading ADC capture files."""
+        return {
+            "kind": "dataset_sample_schema",
+            "name": "sample",
+            "fields": {
+                "representation": self.representation,
+                "axes": ["view", "rx", "chirp", "adc"],
+                "shape": [
+                    len(VIEW_NAMES),
+                    DEFAULT_NUM_RX,
+                    DEFAULT_NUM_CHIRPS_PER_FRAME,
+                    DEFAULT_NUM_ADC_SAMPLES,
+                ],
+                "dtype": "complex64",
+                "reader_id": "hupr/raw_adc",
+                "capture_device": "IWR1843Boost",
+            },
+        }
 
-    @property
-    def dataset_metadata(self) -> DatasetMetadata:
-        return self._dataset_metadata
+    def __getitem__(self, index: int) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
+        record = self.records[index]
+        if not hasattr(self, "_rows"):
+            self.metadata_rows()
+        values = np.stack(
+            [
+                decode_iwr1843_adc_segment(
+                    path,
+                    chirp_start=record["frame"] * DEFAULT_NUM_CHIRPS_PER_FRAME,
+                    chirp_count=DEFAULT_NUM_CHIRPS_PER_FRAME,
+                )
+                for path in record["paths"]
+            ]
+        )
+        metadata = SignalMetadata(
+            modality="mmwave",
+            reader_id="hupr/raw_adc",
+            capture_device="IWR1843Boost",
+            extra={
+                **self._rows[index],
+                "variant": self.variant,
+                "representation": self.representation,
+                "task": self.task,
+            },
+        )
+        metadata.set_coord("view", np.asarray(VIEW_NAMES))
+        signal = RadioTensor(
+            torch.from_numpy(values),
+            axis_schema=AxisSchema(("view", "rx", "chirp", "adc")),
+            metadata=metadata,
+        )
+        return signal, {
+            "joints": torch.from_numpy(record["joints"].copy()),
+            "bbox": torch.from_numpy(record["bbox"].copy()),
+        }
 
-    @property
-    def dataset_card(self) -> DatasetCard:
-        return _hupr_card()
+
+class _RadarMapUnpickler(pickle.Unpickler):
+    """Decode NumPy arrays, scalars, and Python builtins without arbitrary imports."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        allowed: dict[tuple[str, str], Any] = {
+            ("numpy", "dtype"): np.dtype,
+            ("numpy", "ndarray"): np.ndarray,
+            ("builtins", "complex"): complex,
+            ("builtins", "slice"): slice,
+        }
+        numpy_core = np._core if hasattr(np, "_core") else np.core
+        for prefix in ("numpy.core.multiarray", "numpy._core.multiarray"):
+            allowed[(prefix, "_reconstruct")] = numpy_core.multiarray._reconstruct
+            allowed[(prefix, "scalar")] = numpy_core.multiarray.scalar
+        for prefix in ("numpy.core.numeric", "numpy._core.numeric"):
+            allowed[(prefix, "_frombuffer")] = numpy_core.numeric._frombuffer
+        if (module, name) not in allowed:
+            raise pickle.UnpicklingError(f"Unsupported pickle global: {module}.{name}")
+        return allowed[(module, name)]
+
+
+class HuPRRadarMapPoseDataset:
+    """Index precomputed dual-view complex64 HuPR radar maps with pose targets.
+
+    Args:
+        root (str | Path): Extracted release root containing ``radar_maps/single_*.pkl``
+            and ``annotations/hrnet_annot_{train,val,test}.json``.
+        variant (str): Declared dataset variant name.
+        representation (str): Declared signal representation name.
+        task (str): Declared task binding name.
+        cache_captures (int): Maximum number of capture pickle payloads cached in memory
+            per dataset instance (worker process).
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        variant: str = "full",
+        representation: str = "radar_map",
+        task: str = "human-pose",
+        cache_captures: int = 2,
+    ) -> None:
+        if (
+            isinstance(cache_captures, bool)
+            or not isinstance(cache_captures, int)
+            or cache_captures < 1
+        ):
+            raise ValueError(f"cache_captures must be an int >= 1, got {cache_captures!r}.")
+        self.root = Path(root)
+        self.variant = variant
+        self.representation = representation
+        self.task = task
+        self._max_cached_captures = int(cache_captures)
+        self._cache_pid = os.getpid()
+        self._capture_cache: OrderedDict[Path, tuple[Sequence[object], Sequence[object]]] = (
+            OrderedDict()
+        )
+
+        candidates = [
+            self.root / "radar_maps",
+            self.root,
+        ]
+        roots = [p for p in candidates if p.is_dir() and any(p.glob("single_*.pkl"))]
+        if len(roots) != 1:
+            raise ValueError("Expected exactly one HuPR radar_maps root with single_*.pkl")
+        capture_root = roots[0]
+
+        split_ids = _load_annotation_capture_index()
+        self.records: list[dict[str, Any]] = []
+        for split, scene_ids in split_ids.items():
+            annotation_candidates = [
+                self.root / "annotations" / f"hrnet_annot_{split}.json",
+                self.root / f"hrnet_annot_{split}.json",
+            ]
+            found = [path for path in annotation_candidates if path.is_file()]
+            if not found:
+                continue
+            if len(found) != 1:
+                raise ValueError(f"Ambiguous HuPR {split} annotations")
+            annotation_path = found[0]
+            groups = json.loads(annotation_path.read_text(encoding="utf-8"))
+            if not isinstance(groups, list) or len(groups) != len(scene_ids):
+                raise ValueError(f"{annotation_path}: expected {len(scene_ids)} capture groups")
+            for scene_id, blocks in zip(scene_ids, groups, strict=True):
+                pkl_path = capture_root / f"single_{scene_id}.pkl"
+                if not pkl_path.is_file():
+                    continue
+                seen: set[int] = set()
+                for block in blocks:
+                    frame = int(Path(block["image"]).stem)
+                    if frame in seen or frame < 0:
+                        raise ValueError(f"{annotation_path}: duplicate or negative frame {frame}")
+                    seen.add(frame)
+                    joints = np.array(block["joints"], dtype=np.float32, copy=True)
+                    bbox = np.array(block["bbox"], dtype=np.float32, copy=True)
+                    if joints.shape != (14, 2) or bbox.shape != (4,):
+                        raise ValueError(
+                            f"{annotation_path}: expected 14x2 joints and four bbox corners"
+                        )
+                    if not np.isfinite(joints).all() or not np.isfinite(bbox).all():
+                        raise ValueError(f"{annotation_path}: non-finite pose annotation")
+                    if bbox[2] < bbox[0] or bbox[3] < bbox[1]:
+                        raise ValueError(f"{annotation_path}: inverted bounding box")
+                    bbox[2:] -= bbox[:2]
+                    self.records.append(
+                        {
+                            "scene_id": int(scene_id),
+                            "frame": frame,
+                            "pkl_path": pkl_path,
+                            "annotation_path": annotation_path,
+                            "joints": joints,
+                            "bbox": bbox,
+                        }
+                    )
+        if not self.records:
+            raise ValueError(
+                "No HuPR radar_maps captures with official hrnet_annot annotations found"
+            )
+        self.dataset_metadata = builtin_dataset_metadata(
+            "hupr",
+            name="HuPR",
+            modalities=("mmwave",),
+            sample_count=len(self.records),
+            device_type="IWR1843Boost",
+            extra={
+                "variant": self.variant,
+                "representation": self.representation,
+                "task": self.task,
+                "dataset_target_layout": {"joints": [14, 2], "bbox": [4]},
+            },
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_capture_cache"] = OrderedDict()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._cache_pid = os.getpid()
+        self._capture_cache = OrderedDict()
+
+    def _load_capture(self, pkl_path: Path) -> tuple[Sequence[object], Sequence[object]]:
+        current_pid = os.getpid()
+        if current_pid != self._cache_pid:
+            self._capture_cache.clear()
+            self._cache_pid = current_pid
+        cached = self._capture_cache.get(pkl_path)
+        if cached is not None:
+            self._capture_cache.move_to_end(pkl_path)
+            return cached
+        while len(self._capture_cache) >= self._max_cached_captures:
+            self._capture_cache.popitem(last=False)
+        with pkl_path.open("rb") as handle:
+            payload = _RadarMapUnpickler(handle).load()
+        if not isinstance(payload, dict) or "hori" not in payload or "vert" not in payload:
+            raise ValueError(
+                f"{pkl_path}: expected dict payload containing 'hori' and 'vert' radar maps"
+            )
+        hori = payload["hori"]
+        vert = payload["vert"]
+        if (
+            not isinstance(hori, (list, tuple))
+            or not isinstance(vert, (list, tuple))
+            or len(hori) != len(vert)
+            or len(hori) == 0
+        ):
+            raise ValueError(
+                f"{pkl_path}: unequal or empty horizontal/vertical radar map sequences"
+            )
+        entry = (hori, vert)
+        self._capture_cache[pkl_path] = entry
+        return entry
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def get_sample_id(self, index: int) -> str:
+        record = self.records[index]
+        return f"single_{record['scene_id']}/frame={record['frame']}"
+
+    def get_group_id(self, index: int) -> str:
+        record = self.records[index]
+        return f"single_{record['scene_id']}"
+
+    def get_target_schema(self) -> dict[str, object]:
+        return {"joints": [14, 2], "bbox": [4]}
+
+    def metadata_rows(self) -> list[dict[str, object]]:
+        """Return source identities and frame indices without loading pickle payloads."""
+        if hasattr(self, "_rows"):
+            return [dict(row) for row in self._rows]
+        self._rows: list[dict[str, object]] = [
+            {
+                "sample_id": f"single_{r['scene_id']}/frame={r['frame']}",
+                "scene_id": r["scene_id"],
+                "frame_index": r["frame"],
+                "radar_map_path": str(r["pkl_path"]),
+            }
+            for r in self.records
+        ]
+        return [dict(row) for row in self._rows]
+
+    def sample_describe_tree(self) -> dict[str, object]:
+        """Return metadata-only sample schema without reading radar_maps pickle files."""
+        return {
+            "kind": "dataset_sample_schema",
+            "name": "sample",
+            "fields": {
+                "representation": self.representation,
+                "axes": ["range", "azimuth", "elevation", "view"],
+                "shape": [
+                    DEFAULT_RANGE_BINS,
+                    DEFAULT_AZIMUTH_BINS,
+                    DEFAULT_ELEVATION_BINS,
+                    len(VIEW_NAMES),
+                ],
+                "dtype": "complex64",
+                "reader_id": "hupr/radar_map",
+                "capture_device": "IWR1843Boost",
+            },
+        }
+
+    def __getitem__(self, index: int) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
+        record = self.records[index]
+        if not hasattr(self, "_rows"):
+            self.metadata_rows()
+        pkl_path: Path = record["pkl_path"]
+        frame: int = record["frame"]
+        hori_frames, vert_frames = self._load_capture(pkl_path)
+        if not 0 <= frame < len(hori_frames):
+            raise ValueError(
+                f"{pkl_path}: annotated frame {frame} out of range for {len(hori_frames)} frames"
+            )
+        hori = np.asarray(hori_frames[frame], dtype=np.complex64)
+        vert = np.asarray(vert_frames[frame], dtype=np.complex64)
+        if hori.shape != _EXPECTED_MAP_SHAPE or vert.shape != _EXPECTED_MAP_SHAPE:
+            raise ValueError(
+                f"{pkl_path} frame {frame}: expected hori/vert shape {_EXPECTED_MAP_SHAPE}, "
+                f"got hori={hori.shape}, vert={vert.shape}"
+            )
+        if (
+            not np.isfinite(hori.real).all()
+            or not np.isfinite(hori.imag).all()
+            or not np.isfinite(vert.real).all()
+            or not np.isfinite(vert.imag).all()
+        ):
+            raise ValueError(f"{pkl_path} frame {frame}: non-finite complex64 radar map values")
+        values = np.ascontiguousarray(np.stack([hori, vert], axis=-1), dtype=np.complex64)
+        metadata = SignalMetadata(
+            modality="mmwave",
+            reader_id="hupr/radar_map",
+            capture_device="IWR1843Boost",
+            extra={
+                **self._rows[index],
+                "variant": self.variant,
+                "representation": self.representation,
+                "task": self.task,
+            },
+        )
+        metadata.set_coord("range", np.arange(DEFAULT_RANGE_BINS, dtype=np.int64), unit="range_bin")
+        metadata.set_coord(
+            "azimuth", np.arange(DEFAULT_AZIMUTH_BINS, dtype=np.int64), unit="azimuth_bin"
+        )
+        metadata.set_coord(
+            "elevation", np.arange(DEFAULT_ELEVATION_BINS, dtype=np.int64), unit="elevation_bin"
+        )
+        metadata.set_coord("view", np.asarray(VIEW_NAMES))
+        signal = RadioTensor(
+            torch.from_numpy(values),
+            axis_schema=AxisSchema(("range", "azimuth", "elevation", "view")),
+            metadata=metadata,
+        )
+        return signal, {
+            "joints": torch.from_numpy(record["joints"].copy()),
+            "bbox": torch.from_numpy(record["bbox"].copy()),
+        }
 
 
 __all__ = [
-    "HUPR_BANDWIDTH",
-    "HUPR_CENTER_FREQ",
-    "HuPRDataset",
-    "HuPRSample",
+    "DEFAULT_AZIMUTH_BINS",
+    "DEFAULT_ELEVATION_BINS",
+    "DEFAULT_NUM_ADC_SAMPLES",
+    "DEFAULT_NUM_CHIRPS_PER_FRAME",
+    "DEFAULT_NUM_LANES",
+    "DEFAULT_NUM_RX",
+    "DEFAULT_RANGE_BINS",
+    "VIEW_NAMES",
+    "VIEW_TO_INDEX",
+    "HuPRRadarMapPoseDataset",
+    "HuPRRawPoseDataset",
+    "_RadarMapUnpickler",
+    "decode_iwr1843_adc",
+    "decode_iwr1843_adc_segment",
+    "infer_num_frames",
 ]

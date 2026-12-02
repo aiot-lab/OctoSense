@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from octosense.io.semantics.loader import load_reader_definition_bundle
+from octosense.io.readers._sidecars import load_reader_definition_bundle
 from octosense.io.semantics.metadata import SignalMetadata
 
 if TYPE_CHECKING:
@@ -30,28 +30,48 @@ CHANNEL_CENTER_FREQUENCY_MHZ_2G: dict[int, float] = {
 }
 CHANNEL_CENTER_FREQUENCY_MHZ_5G: dict[int, float] = {
     36: 5180.0,
+    38: 5190.0,
     40: 5200.0,
+    42: 5210.0,
     44: 5220.0,
+    46: 5230.0,
     48: 5240.0,
+    50: 5250.0,
     52: 5260.0,
+    54: 5270.0,
     56: 5280.0,
+    58: 5290.0,
     60: 5300.0,
+    62: 5310.0,
     64: 5320.0,
     100: 5500.0,
+    102: 5510.0,
     104: 5520.0,
+    106: 5530.0,
     108: 5540.0,
+    110: 5550.0,
     112: 5560.0,
+    114: 5570.0,
     116: 5580.0,
+    118: 5590.0,
     120: 5600.0,
+    122: 5610.0,
     124: 5620.0,
+    126: 5630.0,
     128: 5640.0,
     132: 5660.0,
+    134: 5670.0,
     136: 5680.0,
+    138: 5690.0,
     140: 5700.0,
+    142: 5710.0,
     144: 5720.0,
     149: 5745.0,
+    151: 5755.0,
     153: 5765.0,
+    155: 5775.0,
     157: 5785.0,
+    159: 5795.0,
     161: 5805.0,
     165: 5825.0,
 }
@@ -109,11 +129,7 @@ def resolve_wifi_subcarrier_spacing_hz(
             resolved_narrow = str(rate_format).strip().upper() in _NARROW_SPACING_RATE_FORMATS
     else:
         resolved_narrow = bool(narrow_spacing)
-    return (
-        NARROW_WIFI_SUBCARRIER_SPACING_HZ
-        if resolved_narrow
-        else BASE_WIFI_SUBCARRIER_SPACING_HZ
-    )
+    return NARROW_WIFI_SUBCARRIER_SPACING_HZ if resolved_narrow else BASE_WIFI_SUBCARRIER_SPACING_HZ
 
 
 def build_centered_wifi_subcarrier_indices(num_subc: int) -> np.ndarray:
@@ -139,6 +155,22 @@ def build_centered_wifi_subcarrier_indices(num_subc: int) -> np.ndarray:
 
 
 def channel_to_center_freq(channel: int) -> float:
+    """Look up the center frequency of a supported WiFi channel.
+
+    Args:
+        channel (int): Channel number from the configured 2.4 or 5 GHz tables.
+
+    Returns:
+        float: Center frequency in Hz.
+
+    Raises:
+        ValueError: If the channel is not present in either table.
+
+    Examples:
+        >>> from octosense.io.profiles.wifi import channel_to_center_freq
+        >>> channel_to_center_freq(36)
+        5180000000.0
+    """
     freq = CHANNEL_CENTER_FREQUENCY_HZ.get(channel)
     if freq is None:
         raise ValueError(f"Unknown WiFi channel number: {channel}")
@@ -146,14 +178,30 @@ def channel_to_center_freq(channel: int) -> float:
 
 
 def is_5ghz_channel(channel: int) -> bool:
+    """Return whether the channel occurs in the configured 5 GHz channel table."""
     return channel in CHANNEL_CENTER_FREQUENCY_MHZ_5G
 
 
 def is_2ghz_channel(channel: int) -> bool:
+    """Return whether the channel occurs in the configured 2.4 GHz channel table."""
     return channel in CHANNEL_CENTER_FREQUENCY_MHZ_2G
 
 
 def normalize_wifi_subcarrier_unit(unit: str | None) -> str:
+    """Normalize a subcarrier coordinate unit to its canonical spelling.
+
+    Args:
+        unit (str or None): Unit name, ignoring case and surrounding whitespace.
+            ``None`` and the empty string mean ``"index"``. ``"hz"`` and
+            ``"mhz"`` are aliases for frequency offsets, not absolute frequencies.
+
+    Returns:
+        str: ``"index"``, ``"offset_hz"``, ``"offset_mhz"``, ``"freq_hz"``,
+            or ``"freq_mhz"``.
+
+    Raises:
+        ValueError: If the unit is unsupported.
+    """
     normalized = "" if unit is None else str(unit).strip().lower()
     resolved = _WIFI_SUBCARRIER_UNIT_ALIASES.get(normalized)
     if resolved is None:
@@ -172,6 +220,32 @@ def convert_wifi_subcarrier_values(
     subcarrier_spacing_hz: float | None,
     center_freq_hz: float | None = None,
 ) -> np.ndarray:
+    """Convert subcarrier indices, frequency offsets, and absolute frequencies.
+
+    Args:
+        values (array-like): Numeric coordinates of any shape, including scalars.
+        from_unit (str or None): Input coordinate unit.
+        to_unit (str or None): Output coordinate unit.
+        subcarrier_spacing_hz (float or None): Positive physical tone spacing,
+            required whenever a frequency unit is involved.
+        center_freq_hz (float, optional): Carrier center in Hz, required when an
+            absolute-frequency unit is involved.
+
+    Returns:
+        numpy.ndarray: Float64 coordinates with the same shape as ``values``.
+            Scalar inputs produce a zero-dimensional array. Index-to-index conversion
+            may share storage with a float64 NumPy input.
+
+    Raises:
+        ValueError: If a unit is unsupported, required spacing is nonpositive or
+            missing, or a required carrier center is missing.
+
+    Examples:
+        >>> from octosense.io.profiles.wifi import convert_wifi_subcarrier_values
+        >>> convert_wifi_subcarrier_values([-1, 1], from_unit="index",
+        ...     to_unit="offset_hz", subcarrier_spacing_hz=312500.0)
+        array([-312500.,  312500.])
+    """
     from_unit_normalized = normalize_wifi_subcarrier_unit(from_unit)
     to_unit_normalized = normalize_wifi_subcarrier_unit(to_unit)
     values_array = np.asarray(values, dtype=np.float64)
@@ -179,9 +253,7 @@ def convert_wifi_subcarrier_values(
     def _require_spacing() -> float:
         spacing = 0.0 if subcarrier_spacing_hz is None else float(subcarrier_spacing_hz)
         if spacing <= 0.0:
-            raise ValueError(
-                "WiFi subcarrier conversion requires metadata.subcarrier_spacing > 0."
-            )
+            raise ValueError("WiFi subcarrier conversion requires metadata.subcarrier_spacing > 0.")
         return spacing
 
     def _require_center_freq() -> float:
@@ -218,16 +290,32 @@ def convert_wifi_subcarrier_values(
     return (center_freq + offset_hz) / 1.0e6
 
 
-def get_wifi_subcarrier_indices(source: SignalMetadata | "RadioTensor") -> np.ndarray:
+def get_wifi_subcarrier_indices(source: SignalMetadata | RadioTensor) -> np.ndarray:
+    """Resolve the current subcarrier coordinate as dimensionless indices.
+
+    Args:
+        source (SignalMetadata or RadioTensor): Metadata or signal carrying the
+            selected subcarrier coordinate and physical frequency parameters.
+
+    Returns:
+        numpy.ndarray: Float64 indices. A populated ``subc`` coordinate takes
+        precedence over the legacy ``subcarrier_indices`` list; an absent or
+        unpopulated coordinate falls back to that list.
+
+    Raises:
+        TypeError: If the source does not provide ``SignalMetadata``.
+        ValueError: If coordinate dimensions are not ``("subc",)`` or the unit
+            conversion lacks required physical parameters.
+    """
     metadata = source.metadata if hasattr(source, "metadata") else source
     if not isinstance(metadata, SignalMetadata):
         raise TypeError(f"Expected SignalMetadata or RadioTensor, got {type(source)!r}")
-    if metadata.subcarrier_indices:
-        return np.asarray(metadata.subcarrier_indices, dtype=np.float64)
-
     coord = metadata.get_coord("subc")
+    if coord is not None and coord.dims != ("subc",):
+        raise ValueError("Subcarrier axis values require a 1-D coordinate with dims=('subc',)")
     if coord is None or coord.values is None:
-        return np.asarray([], dtype=np.float64)
+        return np.asarray(metadata.subcarrier_indices, dtype=np.float64)
+    # The selected coordinate is authoritative; legacy lists may describe the source array.
     return convert_wifi_subcarrier_values(
         coord.values,
         from_unit=coord.unit,
@@ -238,10 +326,25 @@ def get_wifi_subcarrier_indices(source: SignalMetadata | "RadioTensor") -> np.nd
 
 
 def get_wifi_subcarrier_axis_values(
-    source: SignalMetadata | "RadioTensor",
+    source: SignalMetadata | RadioTensor,
     *,
     unit: str | None = "index",
 ) -> np.ndarray:
+    """Return the current subcarrier coordinates in the requested unit.
+
+    Args:
+        source (SignalMetadata or RadioTensor): Source of the selected ``subc``
+            coordinate and physical spacing/carrier parameters.
+        unit (str or None): Canonical unit or accepted alias. Default: ``"index"``.
+
+    Returns:
+        numpy.ndarray: Float64 subcarrier coordinates, preserving their shape.
+
+    Raises:
+        TypeError: If the source does not provide ``SignalMetadata``.
+        ValueError: If the coordinate dimensions or units are invalid, or a
+            required spacing/carrier value is unavailable.
+    """
     metadata = source.metadata if hasattr(source, "metadata") else source
     if not isinstance(metadata, SignalMetadata):
         raise TypeError(f"Expected SignalMetadata or RadioTensor, got {type(source)!r}")
@@ -255,6 +358,19 @@ def get_wifi_subcarrier_axis_values(
 
 
 def get_wifi_subcarrier_axis_label(unit: str | None = "index") -> str:
+    """Return a plotting label for a supported subcarrier coordinate unit.
+
+    Args:
+        unit (str or None): Canonical coordinate unit or accepted alias.
+            Default: ``"index"``.
+
+    Returns:
+        str: Label distinguishing indices, frequency offsets, and absolute
+        frequencies, with Hz or MHz where appropriate.
+
+    Raises:
+        ValueError: If the unit is unsupported.
+    """
     normalized = normalize_wifi_subcarrier_unit(unit)
     if normalized == "index":
         return "Subc (index)"
@@ -268,10 +384,24 @@ def get_wifi_subcarrier_axis_label(unit: str | None = "index") -> str:
 
 
 def get_wifi_subcarrier_axis_info(
-    source: SignalMetadata | "RadioTensor",
+    source: SignalMetadata | RadioTensor,
     *,
     unit: str | None = "index",
 ) -> tuple[np.ndarray, str]:
+    """Return converted subcarrier coordinates together with their axis label.
+
+    Args:
+        source (SignalMetadata or RadioTensor): Source of subcarrier metadata.
+        unit (str or None): Requested coordinate unit. Default: ``"index"``.
+
+    Returns:
+        tuple[numpy.ndarray, str]: Float64 coordinate values and a plotting label.
+
+    Raises:
+        TypeError: If the source has no valid signal metadata.
+        ValueError: If dimensions, units, or required frequency parameters are
+            invalid for the requested conversion.
+    """
     return get_wifi_subcarrier_axis_values(source, unit=unit), get_wifi_subcarrier_axis_label(unit)
 
 

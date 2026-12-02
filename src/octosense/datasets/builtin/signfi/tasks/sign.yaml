@@ -1,0 +1,11 @@
+task_id: classification/sign
+label_files:
+  home: sign-label.yaml
+  lab: sign-label.yaml
+  lab150: lab150-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- environment
+- direction

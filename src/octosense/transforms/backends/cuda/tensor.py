@@ -10,6 +10,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _contract_axes(contract: Mapping[str, object]) -> tuple[str, ...]:
+    axes = contract.get("axes", ())
+    if (
+        not isinstance(axes, Sequence)
+        or isinstance(axes, str)
+        or not all(isinstance(axis, str) for axis in axes)
+    ):
+        raise TypeError("Contract axes must be a sequence of axis names")
+    return tuple(axes)
+
+
 def _normalize_axis(axis: int, ndim: int) -> int:
     normalized = int(axis)
     if normalized < 0:
@@ -41,7 +52,9 @@ def flatten_axes_for_kernel(
         raise ValueError(f"Ordered axes must exist in input_axes, missing={tuple(missing_axes)}")
     unresolved = [axis for axis in axes if axis not in ordered]
     if unresolved:
-        raise ValueError(f"flatten_axes_for_kernel requires full axis ownership, unresolved={tuple(unresolved)}")
+        raise ValueError(
+            f"flatten_axes_for_kernel requires full axis ownership, unresolved={tuple(unresolved)}"
+        )
 
     axis_to_index = {axis: offset + 1 for offset, axis in enumerate(axes)}
     permutation = [0, *(axis_to_index[axis] for axis in ordered)]
@@ -60,7 +73,7 @@ def align_tensor_to_contract(
 ) -> torch.Tensor:
     """Regroup a batch-major tensor from ``source_axes`` into a contract-aligned layout."""
     source = tuple(str(axis) for axis in source_axes)
-    target_axes = tuple(output_contract.get("axes", ()))
+    target_axes = _contract_axes(output_contract)
     if tensor.ndim != len(source) + 1:
         raise ValueError(
             "Tensor rank mismatch for contract alignment: "
@@ -95,7 +108,9 @@ def align_tensor_to_contract(
         raise ValueError(f"Contract alignment left unresolved source axes {tuple(unresolved)}")
 
     aligned = tensor.permute(0, *permutation).reshape(batch_size, *grouped_sizes).contiguous()
-    fixed_sizes = dict(output_contract.get("fixed_sizes", {}))
+    fixed_sizes = output_contract.get("fixed_sizes", {})
+    if not isinstance(fixed_sizes, Mapping):
+        raise TypeError("Contract fixed_sizes must be a mapping")
     for offset, axis_name in enumerate(target_axes, start=1):
         expected = fixed_sizes.get(axis_name)
         if expected is not None and int(aligned.shape[offset]) != int(expected):
@@ -114,7 +129,9 @@ def sample_zscore_batched(
 ) -> torch.Tensor:
     """Z-score each batch sample over selected non-batch axes."""
     if tensor.ndim < 2:
-        raise ValueError(f"sample_zscore_batched expects at least 2 dims, got {tuple(tensor.shape)}")
+        raise ValueError(
+            f"sample_zscore_batched expects at least 2 dims, got {tuple(tensor.shape)}"
+        )
     normalize_dims = tuple(dims) if dims is not None else tuple(range(1, tensor.ndim - 1))
     if not normalize_dims:
         return tensor
@@ -134,7 +151,9 @@ def _apply_optional_preprocess(
         return preprocess(batch)
     mask = skip_mask.to(device=batch.device, dtype=torch.bool).reshape(-1)
     if int(mask.numel()) != int(batch.shape[0]):
-        raise ValueError(f"Skip mask batch mismatch: expected {int(batch.shape[0])}, got {int(mask.numel())}")
+        raise ValueError(
+            f"Skip mask batch mismatch: expected {int(batch.shape[0])}, got {int(mask.numel())}"
+        )
     active_mask = ~mask
     if not bool(active_mask.any()):
         return batch
@@ -193,7 +212,9 @@ def butterworth_iir(
         raise ValueError(f"sample_rate must be positive, got {sample_rate}")
     nyquist = float(sample_rate) / 2.0
     if not 0.0 < float(cutoff_hz) < nyquist:
-        raise ValueError(f"cutoff_hz must satisfy 0 < cutoff < Nyquist ({nyquist}), got {cutoff_hz}")
+        raise ValueError(
+            f"cutoff_hz must satisfy 0 < cutoff < Nyquist ({nyquist}), got {cutoff_hz}"
+        )
     if normalized_type not in {"low", "high"}:
         raise ValueError(f"Unsupported Butterworth filter type '{btype}'")
 
@@ -208,7 +229,7 @@ def butterworth_iir(
     if normalized_type == "low":
         analog_zeros = prototype_zeros
         analog_poles = prototype_poles * warped
-        analog_gain = prototype_gain * (warped ** order)
+        analog_gain = prototype_gain * (warped**order)
     else:
         analog_zeros = torch.zeros(order, dtype=coeff_dtype, device=device)
         analog_poles = warped / prototype_poles
@@ -216,7 +237,9 @@ def butterworth_iir(
 
     fs2 = torch.tensor(2.0 * float(sample_rate), dtype=coeff_dtype, device=device)
     degree = int(analog_poles.numel()) - int(analog_zeros.numel())
-    digital_zeros = (fs2 + analog_zeros) / (fs2 - analog_zeros) if int(analog_zeros.numel()) else analog_zeros
+    digital_zeros = (
+        (fs2 + analog_zeros) / (fs2 - analog_zeros) if int(analog_zeros.numel()) else analog_zeros
+    )
     if degree > 0:
         digital_zeros = torch.cat(
             [digital_zeros, -torch.ones(degree, dtype=coeff_dtype, device=device)],
@@ -250,7 +273,8 @@ def lfilter_initial_state(
     companion[0, :] = -den[1:]
     transition = companion.transpose(0, 1)
     drive = num[1:] - den[1:] * num[0]
-    return torch.linalg.solve(identity - transition, drive).contiguous()
+    solution: torch.Tensor = torch.linalg.solve(identity - transition, drive)
+    return solution.contiguous()
 
 
 def gaussian_window(
@@ -268,7 +292,7 @@ def gaussian_window(
     signal_windows = getattr(getattr(torch, "signal", None), "windows", None)
     gaussian = getattr(signal_windows, "gaussian", None)
     if gaussian is not None:
-        window = gaussian(
+        window: torch.Tensor = gaussian(
             window_length,
             std=float(std),
             sym=False,
@@ -482,7 +506,9 @@ def stft_magnitude_batched(
             f"n_fft={n_fft}, hop_length={hop_length}, win_length={win_length}"
         )
     if int(window.numel()) != int(win_length):
-        raise ValueError(f"Window length mismatch: expected {win_length}, got {int(window.numel())}")
+        raise ValueError(
+            f"Window length mismatch: expected {win_length}, got {int(window.numel())}"
+        )
     spectra = torch.stft(
         sequences.to(torch.complex64),
         n_fft=n_fft,
@@ -570,6 +596,22 @@ class AxisMappedTensorRunner(nn.Module):
         normalize: Callable[[torch.Tensor], torch.Tensor] | None = None,
         project: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> None:
+        """Configure a batch tensor kernel and optional contract alignment.
+
+        Args:
+            input_axes (Sequence[str]): Input axes excluding leading batch.
+            source_axes (Sequence[str]): Kernel output axes excluding leading batch.
+            kernel (Callable): Tensor-to-tensor computation on a batch.
+            output_contract (Mapping, optional): Target contract containing ``axes``.
+            axis_map (Mapping, optional): Target axis to ordered source-axis group.
+            preprocess (Callable, optional): Operation before the kernel.
+            normalize (Callable, optional): Operation immediately after the kernel.
+            project (Callable, optional): Value projection after normalization.
+
+        Raises:
+            ValueError: If a target contract has no axes, lacks a target mapping, or
+                leaves a source output axis unmapped.
+        """
         super().__init__()
         self.input_axes = tuple(str(axis) for axis in input_axes)
         self.source_axes = tuple(str(axis) for axis in source_axes)
@@ -581,12 +623,17 @@ class AxisMappedTensorRunner(nn.Module):
         self.project = project
 
         if self.output_contract is not None:
-            target_axes = tuple(self.output_contract.get("axes", ()))
+            target_axes = _contract_axes(self.output_contract)
             if not target_axes:
-                raise ValueError("AxisMappedTensorRunner requires output_contract['axes'] when output_contract is set")
+                raise ValueError(
+                    "AxisMappedTensorRunner requires output_contract['axes'] "
+                    "when output_contract is set"
+                )
             missing_axes = [axis for axis in target_axes if axis not in self.axis_map]
             if missing_axes:
-                raise ValueError(f"Missing AxisMappedTensorRunner axis_map entries for {missing_axes}")
+                raise ValueError(
+                    f"Missing AxisMappedTensorRunner axis_map entries for {missing_axes}"
+                )
 
             used_source_axes: list[str] = []
             for mapped in self.axis_map.values():
@@ -600,6 +647,19 @@ class AxisMappedTensorRunner(nn.Module):
                 )
 
     def forward(self, batch: torch.Tensor, skip_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run preprocessing, the kernel, normalization, projection, and alignment.
+
+        Args:
+            batch (torch.Tensor): Shape ``(batch, *input_axis_sizes)``.
+            skip_mask (torch.Tensor, optional): Per-sample flags used by optional
+                preprocessing to bypass already processed samples.
+
+        Returns:
+            torch.Tensor: Contiguous batch output, aligned to the target contract when set.
+
+        Raises:
+            ValueError: If input rank does not match the configured axes.
+        """
         expected_ndim = len(self.input_axes) + 1
         if batch.ndim != expected_ndim:
             raise ValueError(

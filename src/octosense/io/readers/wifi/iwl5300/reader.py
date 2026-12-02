@@ -15,11 +15,11 @@ Format:
 - Antenna permutation metadata
 """
 
-from copy import deepcopy
-from collections.abc import Mapping
 import logging
 import math
 import struct
+from collections.abc import Mapping
+from copy import deepcopy
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -27,18 +27,17 @@ from typing import Any
 import numpy as np
 import torch
 
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import RadioTensor, SignalMetadata, build_wifi_csi_axis_schema
-from octosense.io.readers.wifi.base import (
-    BaseWiFiReader,
-    ReaderError,
-    _compact_metadata_kwargs,
-    _optional_float,
-)
 from octosense.io.profiles.wifi import (
     channel_to_center_freq,
     resolve_wifi_subcarrier_spacing_hz,
 )
+from octosense.io.readers._sidecars import load_reader_definition_bundle
+from octosense.io.readers.wifi.base import (
+    BaseWiFiReader,
+    ReaderError,
+    _optional_float,
+)
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
 
 logger = logging.getLogger(__name__)
 
@@ -51,25 +50,15 @@ CODE_STRUCT = struct.Struct(_CONFIG["code_struct"])
 FILE_EXTENSIONS = tuple(_CONFIG["file_extensions"])
 _RATE_MCS_HT_MSK = int(_CONFIG["rate_ht_msk"])
 _RATE_MCS_HT40_MSK = int(_CONFIG["rate_ht40_msk"])
-IWL5300_SUBCARRIER_SPACING_NARROW_HZ = float(
-    _CONFIG["subcarrier_spacing_hz"]["narrow_78k"]
-)
+IWL5300_SUBCARRIER_SPACING_NARROW_HZ = float(_CONFIG["subcarrier_spacing_hz"]["narrow_78k"])
 # IWL5300 exposes a sparse 30-tone subset, but the stored subcarrier indices
 # are still canonical OFDM bin indices. Metadata therefore reports the physical
 # WiFi tone spacing, not the larger gap between sampled bins.
-IWL5300_SUBCARRIER_SPACING_20MHZ_HZ = resolve_wifi_subcarrier_spacing_hz(
-    narrow_spacing=False
-)
-IWL5300_SUBCARRIER_SPACING_40MHZ_HZ = resolve_wifi_subcarrier_spacing_hz(
-    narrow_spacing=False
-)
-_IWL5300_20MHZ_SUBCARRIER_INDICES = [
-    int(value) for value in _CONFIG["subcarrier_indices_20mhz"]
-]
-_IWL5300_40MHZ_SUBCARRIER_INDICES = [
-    int(value) for value in _CONFIG["subcarrier_indices_40mhz"]
-]
-_CANONICAL_DIMENSION_NAMES = tuple(build_wifi_csi_axis_schema().axes)
+IWL5300_SUBCARRIER_SPACING_20MHZ_HZ = resolve_wifi_subcarrier_spacing_hz(narrow_spacing=False)
+IWL5300_SUBCARRIER_SPACING_40MHZ_HZ = resolve_wifi_subcarrier_spacing_hz(narrow_spacing=False)
+_IWL5300_20MHZ_SUBCARRIER_INDICES = [int(value) for value in _CONFIG["subcarrier_indices_20mhz"]]
+_IWL5300_40MHZ_SUBCARRIER_INDICES = [int(value) for value in _CONFIG["subcarrier_indices_40mhz"]]
+_CANONICAL_DIMENSION_NAMES = tuple(build_axis_schema_for_modality("wifi").axes)
 _CANONICAL_DATA_FORMAT = "complex64[time,subc,tx,rx]"
 _IWL5300_CANONICAL_20MHZ_BANDWIDTH_HZ = 20.0e6
 
@@ -121,10 +110,17 @@ class IWL5300Reader(BaseWiFiReader):
 
     Reads binary CSI data from Intel 5300 NIC and outputs RadioTensor objects.
 
+    The ``rx`` axis follows the antenna-port order produced by ``csiread``.
+    The ``rx_chain`` coordinate records the original RF-chain index for each
+    output port and packet. It is indexed by ``("time", "rx")`` and uses
+    zero-based indices. Do not apply the capture's antenna permutation again.
+
     Example:
-        >>> reader = IWL5300Reader()
-        >>> signals = reader.read_file('iwl5300_data.dat')
-        >>> print(signals[0].describe())
+        >>> from octosense.io.readers.wifi import IWL5300Reader
+        >>> reader = IWL5300Reader(channel=36)
+        >>> signal = reader.read("iwl5300_data.dat")
+        >>> signal.axis_schema.axes
+        ('time', 'subc', 'tx', 'rx')
     """
 
     modality = "wifi"
@@ -138,6 +134,7 @@ class IWL5300Reader(BaseWiFiReader):
         *,
         center_freq_hz: float | None = None,
         bandwidth_hz: float | None = None,
+        allow_unknown_frequency: bool = False,
     ) -> None:
         """Initialize IWL5300 reader.
 
@@ -145,6 +142,8 @@ class IWL5300Reader(BaseWiFiReader):
             channel: WiFi channel number for center frequency calculation.
                 Required unless ``center_freq_hz`` is provided explicitly.
             center_freq_hz: Explicit center frequency override in Hz.
+            allow_unknown_frequency: Explicitly allow absent frequency metadata.
+                Does not suppress errors for a supplied invalid channel.
             bandwidth_hz: Explicit bandwidth override in Hz. Required when the
                 capture header does not expose a rate bitfield.
         """
@@ -152,6 +151,7 @@ class IWL5300Reader(BaseWiFiReader):
         self.channel = channel
         self.center_freq_hz = center_freq_hz
         self.bandwidth_hz = bandwidth_hz
+        self.allow_unknown_frequency = allow_unknown_frequency
 
     def _coerce_input_path(self, file_path: str | Path) -> Path:
         """Validate the basic IWL5300 file path contract without parsing packets."""
@@ -212,6 +212,27 @@ class IWL5300Reader(BaseWiFiReader):
         if packet_count <= 0:
             raise ReaderError(f"No valid CSI frames found in {file_path}.")
 
+        raw_permutation = getattr(parser, "perm", None)
+        if raw_permutation is None:
+            raise ReaderError("csiread did not provide the Intel 5300 receive permutation")
+        try:
+            permutation = np.asarray(raw_permutation)
+        except (TypeError, ValueError) as exc:
+            raise ReaderError(
+                "Intel 5300 receive permutation must contain integer indices"
+            ) from exc
+        if permutation.dtype.kind not in "iu":
+            raise ReaderError("Intel 5300 receive permutation must contain integer indices")
+        if (
+            permutation.ndim != 2
+            or permutation.shape[0] < packet_count
+            or permutation.shape[1] < nrxnum
+        ):
+            raise ReaderError("Intel 5300 receive permutation does not match the decoded capture")
+        permutation = permutation[:packet_count, :nrxnum]
+        if not np.all(np.sort(permutation, axis=1) == np.arange(nrxnum)):
+            raise ReaderError("Intel 5300 receive permutation must identify each output port once")
+
         csi_tx_first = np.transpose(
             parser.csi[:packet_count, :, :nrxnum, :ntxnum],
             (0, 1, 3, 2),
@@ -219,6 +240,8 @@ class IWL5300Reader(BaseWiFiReader):
         timestamp_low = np.asarray(parser.timestamp_low[:packet_count], dtype=np.int64)
         return {
             "csi_tx_first": csi_tx_first,
+            "permutation": permutation,
+            "parser_version": np.asarray(str(getattr(csiread, "__version__", "unknown"))),
             "timestamp_low": timestamp_low,
             "bfee_count": np.asarray(parser.bfee_count[:packet_count], dtype=np.int64),
             "n_rx": np.asarray(parser.Nrx[:packet_count], dtype=np.int64),
@@ -249,13 +272,14 @@ class IWL5300Reader(BaseWiFiReader):
             "rate": int(capture["rate"][index]),
         }
 
-    def _read_packet_tensors(self, file_path: str | Path) -> list[RadioTensor]:
+    def read_packets(self, file_path: str | Path) -> list[RadioTensor]:
         """Read all CSI packets from one IWL5300 capture as per-packet tensors."""
         capture = self._read_csiread_capture(file_path)
         signals: list[RadioTensor] = []
         for index, frame_tx_first in enumerate(capture["csi_tx_first"]):
             header = self._build_header_from_capture(capture, index)
             metadata = self._build_metadata(header)
+            self._record_antenna_order(metadata, capture, slice(index, index + 1))
             tensor = self._build_tensor(np.transpose(frame_tx_first, (0, 2, 1)), metadata)
             signals.append(tensor)
 
@@ -263,15 +287,8 @@ class IWL5300Reader(BaseWiFiReader):
         logger.info(f"Read {len(signals)} CSI frames from {file_path}")
         return signals
 
-    def read_file(self, file_path: str | Path) -> RadioTensor:
-        """Canonical file/sample reader path for Intel 5300 captures."""
-        return self._read_sample_tensor(file_path)
-
     def read(self, file_path: str | Path) -> RadioTensor:
-        """Canonical sample-level reader path for Intel 5300 captures."""
-        return self._read_sample_tensor(file_path)
-
-    def _read_sample_tensor(self, file_path: str | Path) -> RadioTensor:
+        """Read one capture as a time-indexed CSI sample."""
         capture = self._read_csiread_capture(file_path)
         packet_count = int(capture["csi_tx_first"].shape[0])
         if packet_count < 2:
@@ -292,11 +309,13 @@ class IWL5300Reader(BaseWiFiReader):
             num_tx=int(merged_data.shape[2]) if merged_data.ndim >= 3 else 0,
             num_rx=int(merged_data.shape[3]) if merged_data.ndim >= 4 else 0,
         )
-        merged_tensor = RadioTensor.from_reader(
+        self._record_antenna_order(metadata, capture)
+        merged_tensor = RadioTensor(
             merged_data,
             self._canonical_wifi_axis_schema(),
             metadata=metadata,
         )
+        merged_tensor.validate()
         logger.info(
             "Merged %d packets into time series: shape=%s, sample_rate=%s Hz",
             packet_count,
@@ -304,6 +323,27 @@ class IWL5300Reader(BaseWiFiReader):
             "unknown" if sample_rate is None else f"{sample_rate:.2f}",
         )
         return merged_tensor
+
+    def _record_antenna_order(
+        self,
+        metadata: SignalMetadata,
+        capture: Mapping[str, np.ndarray],
+        packet_slice: slice = slice(None),
+    ) -> None:
+        """Retain source-chain identity without applying another permutation."""
+        permutation = np.asarray(capture["permutation"][packet_slice], dtype=np.int64)
+        metadata.set_coord(
+            "rx_chain",
+            np.argsort(permutation, axis=1),
+            unit="index",
+            dims=("time", "rx"),
+        )
+        metadata.extra["iwl5300_antenna_order"] = {
+            "output_order": "antenna_port",
+            "permutation_applied_by": "csiread.Intel.read",
+            "parser_version": str(capture["parser_version"].item()),
+            "index_base": 0,
+        }
 
     def _load_csiread(self) -> Any:
         try:
@@ -314,7 +354,7 @@ class IWL5300Reader(BaseWiFiReader):
                 "Install project dependencies before reading Intel 5300 CSI."
             ) from exc
 
-    def _read_first_valid_header(self, file_path: Path) -> dict[str, float | int]:
+    def _read_first_valid_header(self, file_path: Path) -> dict[str, int]:
         try:
             with open(file_path, "rb") as f:
                 header_prefix = f.read(3)
@@ -325,8 +365,7 @@ class IWL5300Reader(BaseWiFiReader):
                 code = CODE_STRUCT.unpack(header_prefix[2:3])[0]
                 if code != VALID_CODE:
                     raise ReaderError(
-                        f"Invalid validation code: 0x{code:02X} "
-                        f"(expected 0x{VALID_CODE:02X})."
+                        f"Invalid validation code: 0x{code:02X} (expected 0x{VALID_CODE:02X})."
                     )
 
                 data_block = f.read(size - 1)
@@ -345,7 +384,7 @@ class IWL5300Reader(BaseWiFiReader):
             raise ReaderError(f"Failed to parse first CSI packet header in {file_path}.")
         return header
 
-    def _parse_header(self, header_bytes: bytes) -> dict | None:
+    def _parse_header(self, header_bytes: bytes) -> dict[str, int] | None:
         """Parse 20-byte packet header."""
         try:
             fields = HEADER_STRUCT.unpack(header_bytes)
@@ -391,9 +430,13 @@ class IWL5300Reader(BaseWiFiReader):
         data = torch.from_numpy(csi_array).unsqueeze(0)  # (1, subc, tx, rx)
 
         # Define AxisSchema
-        return RadioTensor.from_reader(data, build_wifi_csi_axis_schema(), metadata=metadata)
+        tensor = RadioTensor(data, build_axis_schema_for_modality("wifi"), metadata=metadata)
+        tensor.validate()
+        return tensor
 
-    def _build_metadata(self, header: dict, sample_rate: float | None = None) -> SignalMetadata:
+    def _build_metadata(
+        self, header: Mapping[str, float | int], sample_rate: float | None = None
+    ) -> SignalMetadata:
         """Build SignalMetadata from packet header."""
         binding_input = self._build_binding_input(header)
         center_freq = self._resolve_center_freq_hz()
@@ -407,17 +450,14 @@ class IWL5300Reader(BaseWiFiReader):
         )
 
         metadata = SignalMetadata(
-            **_compact_metadata_kwargs(
-                modality="wifi",
-                center_freq=center_freq,
-                bandwidth=bandwidth,
-                sample_rate=_optional_float(sample_rate),
-                subcarrier_spacing=subcarrier_spacing,
-                subcarrier_indices=subcarrier_indices,
-                reader_id=self.reader_id,
-                capture_device=self.device_name,
-                data_version=f"bfee_{int(header['bfee_count'])}",
-            )
+            modality="wifi",
+            center_freq=center_freq,
+            bandwidth=bandwidth,
+            sample_rate=_optional_float(sample_rate),
+            subcarrier_spacing=subcarrier_spacing,
+            reader_id=self.reader_id,
+            capture_device=self.device_name,
+            data_version=f"bfee_{int(header['bfee_count'])}",
         )
 
         metadata.set_coord("time", np.array([0.0]), unit="s")
@@ -433,9 +473,14 @@ class IWL5300Reader(BaseWiFiReader):
         return metadata
 
     def _capture_timestamps_seconds(self, capture: Mapping[str, np.ndarray]) -> np.ndarray:
-        return np.asarray(capture["timestamp_low"], dtype=np.float64) * float(
-            _CONFIG["timestamp_unit_s"]
-        )
+        raw = np.asarray(capture["timestamp_low"], dtype=np.int64)
+        if raw.size >= 2:
+            step = np.diff(raw)
+            wraps = np.cumsum(step < -(1 << 31), dtype=np.int64)
+            unwrapped = raw.copy()
+            unwrapped[1:] += wraps * (1 << 32)
+            raw = unwrapped
+        return raw.astype(np.float64) * float(_CONFIG["timestamp_unit_s"])
 
     def _infer_sample_rate_from_timestamps(self, timestamps: np.ndarray) -> float | None:
         if timestamps.size < 2:
@@ -448,7 +493,7 @@ class IWL5300Reader(BaseWiFiReader):
 
     def _build_sample_metadata(
         self,
-        header: Mapping[str, object],
+        header: Mapping[str, float | int],
         *,
         timestamps: np.ndarray,
         sample_rate: float | None,
@@ -466,18 +511,15 @@ class IWL5300Reader(BaseWiFiReader):
             subcarrier_group_30=True,
         )
         metadata = SignalMetadata(
-            **_compact_metadata_kwargs(
-                modality="wifi",
-                center_freq=center_freq,
-                bandwidth=bandwidth,
-                sample_rate=_optional_float(sample_rate),
-                subcarrier_spacing=subcarrier_spacing,
-                timestamp_start=float(timestamps[0]),
-                subcarrier_indices=subcarrier_indices,
-                reader_id=self.reader_id,
-                capture_device=self.device_name,
-                data_version=f"bfee_{int(header['bfee_count'])}",
-            )
+            modality="wifi",
+            center_freq=center_freq,
+            bandwidth=bandwidth,
+            sample_rate=_optional_float(sample_rate),
+            subcarrier_spacing=subcarrier_spacing,
+            timestamp_start=float(timestamps[0]),
+            reader_id=self.reader_id,
+            capture_device=self.device_name,
+            data_version=f"bfee_{int(header['bfee_count'])}",
         )
         metadata.set_coord("time", timestamps - float(timestamps[0]), unit="s")
         metadata.set_coord(
@@ -496,7 +538,7 @@ class IWL5300Reader(BaseWiFiReader):
         metadata.modality = "wifi"
         return metadata
 
-    def _resolve_center_freq_hz(self) -> float:
+    def _resolve_center_freq_hz(self) -> float | None:
         if self.center_freq_hz is not None:
             return float(self.center_freq_hz)
         if self.channel is not None:
@@ -505,12 +547,14 @@ class IWL5300Reader(BaseWiFiReader):
             except ValueError as exc:
                 raise ReaderError(f"Unknown WiFi channel number: {self.channel}") from exc
 
+        if self.allow_unknown_frequency:
+            return None
         raise ReaderError(
             "IWL5300Reader requires explicit channel or center_freq_hz; "
             "the capture does not expose channel metadata."
         )
 
-    def _resolve_bandwidth_hz(self, header: Mapping[str, object]) -> float:
+    def _resolve_bandwidth_hz(self, header: Mapping[str, float | int]) -> float:
         if self.bandwidth_hz is not None:
             return self._normalize_bandwidth_hz(float(self.bandwidth_hz))
 
@@ -534,9 +578,7 @@ class IWL5300Reader(BaseWiFiReader):
             return list(_IWL5300_20MHZ_SUBCARRIER_INDICES)
         if math.isclose(normalized_bandwidth, 40.0e6, rel_tol=0.0, abs_tol=1.0):
             return list(_IWL5300_40MHZ_SUBCARRIER_INDICES)
-        raise ReaderError(
-            "IWL5300Reader supports only 20 MHz or 40 MHz bandwidth for grouped CSI."
-        )
+        raise ReaderError("IWL5300Reader supports only 20 MHz or 40 MHz bandwidth for grouped CSI.")
 
     def _normalize_bandwidth_hz(self, bandwidth_hz: float) -> float:
         if math.isclose(bandwidth_hz, 20.0e6, rel_tol=0.0, abs_tol=1.0):
@@ -548,8 +590,8 @@ class IWL5300Reader(BaseWiFiReader):
             "Expected 20 MHz or 40 MHz."
         )
 
-    def _build_binding_input(self, header: Mapping[str, object]) -> dict[str, object]:
-        raw_fields = dict(header)
+    def _build_binding_input(self, header: Mapping[str, float | int]) -> dict[str, object]:
+        raw_fields: dict[str, object] = dict(header)
         timestamp_low = raw_fields.get("timestamp_low")
         if timestamp_low is not None and "timestamp" not in raw_fields:
             raw_fields["timestamp"] = timestamp_low

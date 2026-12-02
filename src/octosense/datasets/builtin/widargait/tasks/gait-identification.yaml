@@ -1,0 +1,9 @@
+task_id: gait/identification
+target_binding:
+  fields:
+    identity_label: label
+leakage_keys:
+- date
+- user_id
+- track_id
+- rep_id

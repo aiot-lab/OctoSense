@@ -1,0 +1,10 @@
+name: stratified
+default: true
+description: Class-stratified 80/20 train/val split by sign label.
+strategy: ratio
+fractions:
+  train: 0.8
+  val: 0.2
+method: stratified
+by: label
+seed: 41

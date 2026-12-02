@@ -1,0 +1,17 @@
+task_id: pose/human_pose
+target_binding:
+  fields:
+    pose_keypoints: joints
+    pose_extent: bbox
+  shape_source:
+    pose_keypoints:
+      value:
+      - 14
+      - 2
+    pose_extent:
+      value:
+      - 4
+leakage_keys:
+- subject_id
+- session_id
+- scene_id

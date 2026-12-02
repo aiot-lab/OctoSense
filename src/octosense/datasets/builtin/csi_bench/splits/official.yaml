@@ -1,0 +1,8 @@
+default: true
+description: Official CSI-Bench in-domain train/val/test split from upstream splits/{train_id,val_id,test_id}.json.
+strategy: manifest
+file: official.parquet
+splits:
+- train
+- val
+- test

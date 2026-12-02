@@ -120,3 +120,61 @@ fields:
     target: octo.wifi.tensor.csi
     status: exact
     description: Raw IWLMVM CSI matrix before tensorization.
+extensions:
+  fields:
+    vendor.iwlmvm.field.timestamp_nano:
+      code: IWLMVM_TIMESTAMP_NANO
+      preferred_name: iwlmvm_timestamp_nano
+      category: timing_metadata
+      unit: ns
+      status: vendor_extension
+      source_namespace: vendor.iwlmvm
+      description: Outer IWLMVM ASCII timestamp counter retained as a reader-specific timing field.
+    octo.wifi.field.n_link:
+      code: N_LINK
+      preferred_name: n_link
+      category: topology_metadata
+      status: stable
+      description: Number of wireless links encoded in one packet record.
+    octo.wifi.field.ftm_clock:
+      code: FTM_CLOCK
+      preferred_name: ftm_clock
+      category: timing_metadata
+      status: stable
+      description: Fine timing measurement clock value associated with one capture.
+    octo.wifi.field.rate_flags:
+      code: RATE_FLAGS
+      preferred_name: rate_flags
+      category: phy_metadata
+      status: stable
+      description: Packed PHY rate bitfield reported by the capture tool.
+    octo.wifi.field.antenna_a:
+      code: ANTENNA_A
+      preferred_name: antenna_a
+      category: antenna_metadata
+      status: stable
+      description: Reader-specific per-chain antenna flag or bitfield for chain A.
+    octo.wifi.field.antenna_b:
+      code: ANTENNA_B
+      preferred_name: antenna_b
+      category: antenna_metadata
+      status: stable
+      description: Reader-specific per-chain antenna flag or bitfield for chain B.
+    octo.wifi.field.ldpc:
+      code: LDPC
+      preferred_name: ldpc
+      category: phy_metadata
+      status: stable
+      description: LDPC flag reported by the capture tool.
+    octo.wifi.field.spatial_stream_selector:
+      code: SS
+      preferred_name: ss
+      category: phy_metadata
+      status: stable
+      description: Spatial-stream count or selector reported by the capture tool.
+    octo.wifi.field.beamforming:
+      code: BEAMFORMING
+      preferred_name: beamforming
+      category: phy_metadata
+      status: stable
+      description: Beamforming flag reported by the capture tool.

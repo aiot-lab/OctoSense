@@ -1,44 +1,24 @@
-"""Widar3-specific download hooks for the generic datasets downloader."""
+"""Widar3 source acquisition for dataset cards."""
 
 from __future__ import annotations
 
-import csv
+import json
 import os
 import shutil
+import stat
 import subprocess
 import zipfile
-from pathlib import Path
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.parse import urlparse
 
+from octosense.datasets.card import SourceFile, resolve_sources
+from octosense.datasets.catalog import get_dataset_card
+from octosense.datasets.storage.sources.verified import download_verified_file
 
-DownloadSourceFn = Callable[..., tuple[str, str | None, str]]
-_METADATA_TEMPLATE_PATH = Path(__file__).with_name("metas_template.csv")
-_EXPECTED_SAMPLE_PART = "sample"
-_EXPECTED_FULL_PART = "full"
-
-
-def _string_list(values: Any, *, field_name: str) -> tuple[str, ...]:
-    if values is None or values == "":
-        return ()
-    if not isinstance(values, list):
-        raise ValueError(f"Widar3 card field '{field_name}' must be a list.")
-    return tuple(str(item).strip() for item in values if str(item).strip())
-
-
-def _resolve_part_config(download_config: Mapping[str, Any], part: str | None) -> dict[str, Any]:
-    parts = download_config.get("parts", {})
-    if not isinstance(parts, Mapping):
-        raise ValueError("Widar3 card download.parts must be a mapping.")
-    if part is None:
-        raise ValueError(
-            "Widar3 download requires an explicit part. Use part='sample' for the "
-            "20181211 subset or part='full' for the complete FTP mirror."
-        )
-    payload = parts.get(part)
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"Widar3 card download.parts.{part} must be a mapping.")
-    return {str(key): value for key, value in payload.items()}
+_FTP_USERNAME_ENV = "OCTOSENSE_WIDAR3_FTP_USERNAME"
+_FTP_PASSWORD_ENV = "OCTOSENSE_WIDAR3_FTP_PASSWORD"
 
 
 def _resolve_source_url(source_payload: Mapping[str, Any]) -> str:
@@ -48,43 +28,20 @@ def _resolve_source_url(source_payload: Mapping[str, Any]) -> str:
     return url
 
 
-def _ftp_credentials(download_config: Mapping[str, Any]) -> dict[str, Any]:
-    credentials = download_config.get("ftp_credentials")
-    if credentials is None:
-        return {}
-    if not isinstance(credentials, Mapping):
-        raise ValueError("Widar3 card download.ftp_credentials must be a mapping when provided.")
-    return {str(key): value for key, value in credentials.items()}
-
-
-def _resolve_credential(
-    *payloads: Mapping[str, Any],
-    env_field: str,
-    inline_field: str,
-    label: str,
-) -> str:
-    for payload in payloads:
-        env_name = str(payload.get(env_field) or "").strip()
-        if env_name:
-            env_value = os.environ.get(env_name)
-            if env_value is not None and env_value.strip():
-                return env_value.strip()
-    for payload in payloads:
-        inline_value = str(payload.get(inline_field) or "").strip()
-        if inline_value:
-            return inline_value
-    raise ValueError(f"Widar3 FTP source is missing {label}.")
+def _resolve_credential(env_name: str, label: str) -> str:
+    env_value = os.environ.get(env_name)
+    if env_value is not None and env_value.strip():
+        return env_value.strip()
+    raise ValueError(f"Widar3 FTP source is missing {label} (env: {env_name}).")
 
 
 def _download_ftp_archive(
-    source_payload: Mapping[str, Any],
+    url: str,
     *,
-    ftp_credentials: Mapping[str, Any],
     downloads_root: Path,
     force: bool,
     announce_download: Callable[[str], None],
 ) -> Path:
-    url = _resolve_source_url(source_payload)
     filename = Path(urlparse(url).path).name
     if not filename:
         raise ValueError(f"Widar3 FTP source URL does not point to a file: {url}")
@@ -94,20 +51,8 @@ def _download_ftp_archive(
     if force and target.exists():
         target.unlink()
 
-    username = _resolve_credential(
-        source_payload,
-        ftp_credentials,
-        env_field="username_env",
-        inline_field="username",
-        label="username",
-    )
-    password = _resolve_credential(
-        source_payload,
-        ftp_credentials,
-        env_field="password_env",
-        inline_field="password",
-        label="password",
-    )
+    username = _resolve_credential(_FTP_USERNAME_ENV, "username")
+    password = _resolve_credential(_FTP_PASSWORD_ENV, "password")
     curl_bin = shutil.which("curl")
     if curl_bin is None:
         raise ValueError("Widar3 FTP download requires curl to be installed.")
@@ -138,212 +83,227 @@ def _download_ftp_archive(
     return target
 
 
-def _source_date(source_payload: Mapping[str, Any]) -> str:
-    explicit = str(source_payload.get("date") or "").strip()
-    if explicit:
-        return explicit
-    stem = Path(urlparse(_resolve_source_url(source_payload)).path).stem
-    if stem.startswith("CSI_"):
-        return stem.removeprefix("CSI_")
-    raise ValueError(f"Cannot infer Widar3 archive date from source payload: {source_payload!r}")
-
-
-def _find_date_root(dataset_root: Path, *, date: str) -> Path:
-    canonical = dataset_root / "CSI" / date
-    if canonical.is_dir():
-        return canonical
-    candidate = dataset_root / date
-    if candidate.is_dir():
-        return candidate
-
-    matches = [
-        path
-        for path in dataset_root.rglob(date)
-        if path.is_dir() and path.name == date and path != canonical
-    ]
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise ValueError(f"Widar3 archive extraction did not create a date directory for {date}.")
-    raise ValueError(f"Widar3 archive extraction created multiple candidate date roots for {date}.")
-
-
-def _normalize_date_payload(dataset_root: Path, *, date: str) -> None:
-    canonical_root = dataset_root / "CSI" / date
-    resolved_root = _find_date_root(dataset_root, date=date)
-    canonical_root.parent.mkdir(parents=True, exist_ok=True)
-    if resolved_root != canonical_root:
-        if canonical_root.exists():
-            shutil.rmtree(canonical_root)
-        shutil.move(str(resolved_root), str(canonical_root))
-        parent = resolved_root.parent
-        while parent != dataset_root and parent.exists() and not any(parent.iterdir()):
-            parent.rmdir()
-            parent = parent.parent
-    if not any(canonical_root.rglob("*.dat")):
-        raise ValueError(f"Widar3 normalized date root {canonical_root} does not contain any .dat files.")
-
-
 def _extract_archive(archive_path: Path, *, dataset_root: Path, date: str) -> None:
+    destination = dataset_root / "CSI" / date
     with zipfile.ZipFile(archive_path) as archive:
-        archive.extractall(dataset_root)
-    _normalize_date_payload(dataset_root, date=date)
+        for member in archive.infolist():
+            path = PurePosixPath(member.filename)
+            if (
+                path.is_absolute()
+                or ".." in path.parts
+                or "\\" in member.filename
+                or stat.S_ISLNK(member.external_attr >> 16)
+            ):
+                raise ValueError("Widar3 archive contains an unsafe member path.")
+            parts = path.parts
+            if date in parts:
+                parts = parts[parts.index(date) + 1 :]
+            if not parts:
+                continue
+            target = destination.joinpath(*parts)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+    if not any(destination.rglob("*.dat")):
+        raise ValueError(f"Widar3 archive did not contain DAT recordings for {date}.")
 
 
-def _load_template_rows() -> list[dict[str, str]]:
-    with _METADATA_TEMPLATE_PATH.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle, delimiter="|")
-        return [
-            {str(key).strip(): str(value).strip() for key, value in row.items()}
-            for row in reader
-        ]
+def _extract_bvp_archive(archive_path: Path, *, dataset_root: Path) -> None:
+    """Preserve the author's BVP hierarchy while rejecting unsafe ZIP members."""
+    destination = dataset_root / "BVP"
+    with zipfile.ZipFile(archive_path) as archive:
+        for member in archive.infolist():
+            path = PurePosixPath(member.filename)
+            if (
+                path.is_absolute()
+                or ".." in path.parts
+                or "\\" in member.filename
+                or stat.S_ISLNK(member.external_attr >> 16)
+            ):
+                raise ValueError("Widar3 archive contains an unsafe member path.")
+            parts = path.parts[1:] if path.parts and path.parts[0] == "BVP" else path.parts
+            if not parts:
+                continue
+            target = destination.joinpath(*parts)
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member) as source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+    if not any(destination.rglob("*.mat")):
+        raise ValueError("Official BVP archive did not contain MAT recordings.")
 
 
-def _write_metadata_csv(dataset_root: Path, *, dates: tuple[str, ...]) -> None:
-    selected_dates = set(dates)
-    rows = [row for row in _load_template_rows() if row.get("file") in selected_dates]
-    if not rows:
-        raise ValueError(f"No Widar3 metadata rows matched requested dates: {sorted(selected_dates)}")
-    fieldnames = ["file", "room", "gesture_list", "user", "sample_num"]
-    with (dataset_root / "metas.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="|")
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def _dataset_dates_ready(dataset_root: Path, *, dates: tuple[str, ...]) -> bool:
-    if not dates:
-        return False
-    return all((dataset_root / "CSI" / date).is_dir() for date in dates) and (dataset_root / "metas.csv").is_file()
-
-
-def infer_existing_part(
-    dataset_root: Path,
-    receipt_payload: dict[str, Any] | None,
-    *,
-    download_config: Mapping[str, Any],
-) -> str | None:
-    if receipt_payload is not None:
-        selected_part = receipt_payload.get("selected_part")
-        if isinstance(selected_part, str) and selected_part:
-            try:
-                part_config = _resolve_part_config(download_config, selected_part)
-            except ValueError:
-                part_config = None
-            if part_config is not None:
-                payload = part_config.get("payload", {})
-                if not isinstance(payload, Mapping):
-                    raise ValueError(
-                        f"Widar3 card download.parts.{selected_part}.payload must be a mapping."
-                    )
-                dates = _string_list(
-                    payload.get("dates"),
-                    field_name=f"download.parts.{selected_part}.payload.dates",
-                )
-                if _dataset_dates_ready(dataset_root, dates=dates):
-                    return selected_part
-    for part_name in (_EXPECTED_FULL_PART, _EXPECTED_SAMPLE_PART):
-        try:
-            part_config = _resolve_part_config(download_config, part_name)
-        except ValueError:
-            continue
-        payload = part_config.get("payload", {})
-        if not isinstance(payload, Mapping):
-            raise ValueError(f"Widar3 card download.parts.{part_name}.payload must be a mapping.")
-        dates = _string_list(
-            payload.get("dates"),
-            field_name=f"download.parts.{part_name}.payload.dates",
-        )
-        if _dataset_dates_ready(dataset_root, dates=dates):
-            return part_name
+def _ftp_url_for(source: SourceFile) -> str | None:
+    fallback = source.extra.get("ftp_fallback")
+    if isinstance(fallback, str) and fallback.strip():
+        return fallback.strip()
+    if isinstance(fallback, Mapping):
+        url = str(fallback.get("url") or "").strip()
+        return url or None
     return None
 
 
-def prepare_existing_payload_for_requested_part(
-    dataset_root: Path,
+def _download_source_archive(
+    source: SourceFile,
     *,
-    existing_part: str | None,
-    selected_part: str | None,
-    ignored_names: set[str],
-    download_config: Mapping[str, Any],
-) -> None:
-    del download_config
-    if existing_part == selected_part or selected_part is None:
-        return
-    if existing_part == _EXPECTED_FULL_PART and selected_part == _EXPECTED_SAMPLE_PART:
-        raise ValueError(
-            "Target root already contains Widar3 full. Use a different root for the smaller "
-            "sample subset instead of replacing the full dataset in place."
+    downloads_root: Path,
+    force: bool,
+    announce_download: Callable[[str], None],
+) -> tuple[Path, str, str]:
+    """Download one SourceFile over verified HTTPS, with explicit FTP mode and fallback."""
+    transport = os.environ.get("OCTOSENSE_WIDAR3_TRANSPORT", "https").strip().lower()
+    if transport not in {"https", "ftp"}:
+        raise ValueError("OCTOSENSE_WIDAR3_TRANSPORT must be https or ftp.")
+
+    ftp_url = _ftp_url_for(source)
+    if source.kind == "http_archive" and transport != "ftp":
+        name = source.filename
+        if Path(name).name != name:
+            raise ValueError("Widar3 download filename must be a plain filename.")
+        announce_download(f"widar3 https: {name} <= {source.url}")
+        try:
+            archive = download_verified_file(
+                source.to_download_dict(),
+                downloads_root / name,
+                force=force,
+            )
+            return archive, source.url, "http_archive"
+        except OSError:
+            if not ftp_url:
+                raise
+            announce_download(f"HTTPS failed for {name}; trying the publisher's FTP archive.")
+
+    if not ftp_url:
+        raise ValueError(f"Widar3 source {source.source_id!r} has no FTP fallback URL.")
+    archive = _download_ftp_archive(
+        ftp_url,
+        downloads_root=downloads_root,
+        force=force,
+        announce_download=announce_download,
+    )
+    return archive, ftp_url, "ftp_archive"
+
+
+def _source_ready(root: Path, source: SourceFile) -> bool:
+    if source.source_id == "bvp" or source.filename.upper() == "BVP.ZIP":
+        return (root / "BVP").is_dir() and any((root / "BVP").rglob("*.mat"))
+    date = str(source.extra.get("date") or "").strip()
+    if not date:
+        return False
+    return (root / "CSI" / date).is_dir() and any((root / "CSI" / date).rglob("*.dat"))
+
+
+def acquire_sources(
+    sources: tuple[SourceFile, ...],
+    root: Path,
+    *,
+    force: bool = False,
+    announce_download: Callable[[str], None] | None = None,
+) -> Path:
+    """Download, verify, and idempotently extract Widar3 sources into a cache root.
+
+    Each source is tracked by an individual receipt under ``root/_receipts/<source_id>.json``
+    so multiple variants share the same extracted tree without duplicate transfers.
+    """
+    announce = announce_download or (lambda _msg: None)
+    dataset_root = Path(root).expanduser().resolve()
+    downloads_root = dataset_root / "_downloads"
+    receipts_root = dataset_root / "_receipts"
+    downloads_root.mkdir(parents=True, exist_ok=True)
+    receipts_root.mkdir(parents=True, exist_ok=True)
+
+    completed_ftp_dates: set[str] = set()
+    for source in sources:
+        receipt_path = receipts_root / f"{source.source_id}.json"
+        if not force and receipt_path.is_file() and _source_ready(dataset_root, source):
+            continue
+
+        is_bvp = source.source_id == "bvp" or source.filename.upper() == "BVP.ZIP"
+        date = "" if is_bvp else str(source.extra.get("date") or "").strip()
+        if not is_bvp and not date:
+            raise ValueError(f"Widar3 CSI source {source.source_id!r} is missing 'date'")
+
+        if not is_bvp and date in completed_ftp_dates:
+            receipt_path.write_text(
+                json.dumps(
+                    {
+                        "source_id": source.source_id,
+                        "filename": source.filename,
+                        "size": source.size,
+                        "transport": "ftp_archive",
+                        "date": date,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            continue
+
+        archive_path, source_url, transport = _download_source_archive(
+            source,
+            downloads_root=downloads_root,
+            force=force,
+            announce_download=announce,
         )
-    if existing_part == _EXPECTED_SAMPLE_PART and selected_part == _EXPECTED_FULL_PART:
-        for entry in dataset_root.iterdir():
-            if entry.name in ignored_names or entry.name.startswith("."):
-                continue
-            if entry.is_dir():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+        if is_bvp:
+            _extract_bvp_archive(archive_path, dataset_root=dataset_root)
+        else:
+            _extract_archive(archive_path, dataset_root=dataset_root, date=date)
+            if transport == "ftp_archive":
+                completed_ftp_dates.add(date)
+
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "source_id": source.source_id,
+                    "filename": source.filename,
+                    "size": source.size,
+                    "url": source_url,
+                    "transport": transport,
+                    **({"date": date} if date else {}),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    return dataset_root
 
 
 def download_widar3_dataset(
     dataset_root: Path,
-    downloads_root: Path,
     *,
-    card: Any,
-    download_config: Mapping[str, Any],
-    part: str | None,
-    force: bool,
-    ignored_names: set[str],
-    source_root: str | Path | None,
-    announce_download: Callable[[str], None],
-    download_source: DownloadSourceFn,
-    reset_dataset_payload: Callable[[], None],
-) -> tuple[str, str | None, str, Path | None]:
-    del card, ignored_names, source_root, download_source
-    part_config = _resolve_part_config(download_config, part)
-    payload = part_config.get("payload", {})
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"Widar3 card download.parts.{part}.payload must be a mapping.")
-    ftp_credentials = _ftp_credentials(download_config)
-    part_dates = _string_list(payload.get("dates"), field_name=f"download.parts.{part}.payload.dates")
-    part_variant = str(payload.get("variant") or "").strip() or str(part)
-    raw_sources = part_config.get("sources", ())
-    if not isinstance(raw_sources, list) or not raw_sources:
-        raise ValueError(f"Widar3 card download.parts.{part}.sources must be a non-empty list.")
-    sources = [{str(key): value for key, value in source.items()} for source in raw_sources if isinstance(source, Mapping)]
-    if len(sources) != len(raw_sources):
-        raise ValueError(f"Widar3 card download.parts.{part}.sources entries must be mappings.")
-
-    if force:
-        reset_dataset_payload()
-    elif _dataset_dates_ready(dataset_root, dates=part_dates):
-        return (
-            "reuse_existing",
-            _resolve_source_url(sources[0]),
-            f"Widar3 {part_variant} payload already available.",
-            None,
-        )
-
-    for source in sources:
-        archive_path = _download_ftp_archive(
-            source,
-            ftp_credentials=ftp_credentials,
-            downloads_root=downloads_root,
-            force=force,
-            announce_download=announce_download,
-        )
-        _extract_archive(
-            archive_path,
-            dataset_root=dataset_root,
-            date=_source_date(source),
-        )
-    _write_metadata_csv(dataset_root, dates=part_dates)
-    note = f"Widar3 {part_variant} prepared from the FTP archive set ({len(sources)} archive(s))."
-    return "ftp_archive", _resolve_source_url(sources[0]), note, None
+    variant: str = "full",
+    representation: str = "raw_csi",
+    force: bool = False,
+    announce_download: Callable[[str], None] | None = None,
+) -> Path:
+    """Acquire sources for one Widar3 (variant, representation) pair."""
+    card = get_dataset_card("widar3")
+    if card is None:
+        raise RuntimeError("Widar3 card is unavailable")
+    sources = resolve_sources(
+        card,
+        variant=variant,
+        modality="wifi",
+        representation=representation,
+    )
+    return acquire_sources(
+        sources,
+        dataset_root,
+        force=force,
+        announce_download=announce_download,
+    )
 
 
 __all__ = [
+    "acquire_sources",
     "download_widar3_dataset",
-    "infer_existing_part",
-    "prepare_existing_payload_for_requested_part",
 ]

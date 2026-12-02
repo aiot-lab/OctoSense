@@ -1,0 +1,8 @@
+task_name: MotionSourceRecognition
+task_id: classification/activity
+label_file: motion-source-recognition-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- user

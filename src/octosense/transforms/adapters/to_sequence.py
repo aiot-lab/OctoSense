@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
 import torch
 
+from octosense.core import TransformRecord
 from octosense.core.contracts import AxisContract
-from octosense.io.semantics.metadata import TransformRecord
 from octosense.io.semantics.schema import AxisMetadata, AxisSchema
-from octosense.io.tensor import RadioTensor
-from octosense.transforms.core.registry import registered_operator
+from octosense.io.tensor import RadioTensor, is_tracking_meta
 from octosense.transforms.core.base import BaseTransform
+from octosense.transforms.core.registry import registered_operator
 
 
 @registered_operator(
@@ -25,30 +26,67 @@ class ToSequence(BaseTransform):
 
     def __init__(
         self,
-        flatten_axes: tuple[str, ...],
+        flatten_axes: Sequence[str] | None = None,
         *,
         time_axis: str = "time",
         value: Literal["magnitude", "real", "imag"] = "magnitude",
     ) -> None:
+        """Configure feature flattening and scalar projection for a sequence.
+
+        Args:
+            flatten_axes (Sequence[str], optional): Nonempty group merged in the supplied
+                order. When ``None``, all non-batch axes other than ``time_axis`` are
+                flattened in source order.
+            time_axis (str, optional): Retained temporal axis. Default: ``"time"``.
+            value (str, optional): ``"magnitude"``, ``"real"``, or ``"imag"`` projection.
+                Imaginary projection requires complex data. Default: ``"magnitude"``.
+
+        Raises:
+            ValueError: If an empty ``flatten_axes`` sequence is explicitly supplied.
+        """
         super().__init__()
-        if not flatten_axes:
-            raise ValueError("flatten_axes must not be empty")
-        self.flatten_axes = flatten_axes
+        if flatten_axes is not None:
+            resolved = tuple(str(axis) for axis in flatten_axes)
+            if not resolved:
+                raise ValueError("flatten_axes must not be empty")
+            self.flatten_axes: tuple[str, ...] | None = resolved
+        else:
+            self.flatten_axes = None
         self.time_axis = time_axis
         self.value = value
 
+    def _resolve_flatten_axes(self, x: RadioTensor) -> tuple[str, ...]:
+        if self.flatten_axes is not None:
+            return self.flatten_axes
+        inferred = tuple(
+            axis_name
+            for axis_name in x.axis_schema.axes
+            if axis_name not in {self.time_axis, "batch"}
+        )
+        if not inferred:
+            raise ValueError(
+                "ToSequence could not infer flatten_axes from "
+                f"{x.axis_schema.axes} with time_axis={self.time_axis!r}"
+            )
+        return inferred
+
     @property
     def input_contract(self) -> AxisContract:
-        return AxisContract(required_axes=[self.time_axis, *self.flatten_axes])
+        """Require the configured time axis and any explicitly specified flatten axes."""
+        required = [self.time_axis, *(self.flatten_axes or ())]
+        return AxisContract(required_axes=required)
 
     @property
     def output_contract(self) -> AxisContract:
+        """Preserve remaining axes and append the temporal and feature axes."""
         return AxisContract()
 
     def expected_output_schema(self, input_rt: RadioTensor) -> AxisSchema:
+        """Infer remaining axes followed by the configured time axis and ``feature``."""
         axis_names = list(input_rt.axis_schema.axes)
         time_idx = input_rt.get_axis_index(self.time_axis)
-        flatten_indices = [input_rt.get_axis_index(name) for name in self.flatten_axes]
+        flatten_axes = self._resolve_flatten_axes(input_rt)
+        flatten_indices = [input_rt.get_axis_index(name) for name in flatten_axes]
         remaining = [
             idx for idx in range(len(axis_names)) if idx not in flatten_indices and idx != time_idx
         ]
@@ -62,11 +100,25 @@ class ToSequence(BaseTransform):
         return AxisSchema(tuple(new_axes), axis_metadata=axis_metadata)
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Project values to float32 and merge selected feature dimensions.
 
+        Args:
+            x (RadioTensor): Signal containing distinct time and flatten axes.
+
+        Returns:
+            RadioTensor: Contiguous float32 data shaped ``(*remaining_sizes, T, F)``
+                where ``F`` is the product of flatten-axis sizes. Metadata is copied;
+                coordinates depending on flattened axes are invalidated.
+
+        Raises:
+            ValueError: If the value projection is unsupported.
+            RuntimeError: If imaginary projection is requested for real input, or axis
+                groups produce an invalid tensor permutation.
+        """
         axis_names = list(x.axis_schema.axes)
         time_idx = x.get_axis_index(self.time_axis)
-        flatten_indices = [x.get_axis_index(name) for name in self.flatten_axes]
+        flatten_axes = self._resolve_flatten_axes(x)
+        flatten_indices = [x.get_axis_index(name) for name in flatten_axes]
         remaining = [
             idx for idx in range(len(axis_names)) if idx not in flatten_indices and idx != time_idx
         ]
@@ -100,19 +152,19 @@ class ToSequence(BaseTransform):
         axis_metadata["feature"] = AxisMetadata("feature", None, "Flattened RF feature axis")
 
         metadata = x.metadata.copy()
-        for axis_name in self.flatten_axes:
-            metadata.coords.pop(axis_name, None)
-        metadata.transforms.append(
-            TransformRecord(
-                name="ToSequence",
-                params={
-                    "flatten_axes": list(self.flatten_axes),
-                    "time_axis": self.time_axis,
-                    "value": self.value,
-                },
-                timestamp=time.time(),
+        metadata.drop_coords_for_axes(flatten_axes, "ToSequence flattens feature axes")
+        if is_tracking_meta():
+            metadata.transforms.append(
+                TransformRecord(
+                    name="ToSequence",
+                    params={
+                        "flatten_axes": list(flatten_axes),
+                        "time_axis": self.time_axis,
+                        "value": self.value,
+                    },
+                    timestamp=time.time(),
+                )
             )
-        )
         return RadioTensor(data, AxisSchema(tuple(new_axes), axis_metadata=axis_metadata), metadata)
 
 
@@ -121,10 +173,10 @@ class ToSequence(BaseTransform):
     description="Pool variable-size point clouds into fixed-width sequence features.",
 )
 class PointStatsSequence(BaseTransform):
-    """Aggregate a ``(time, point, feature)`` point cloud into ``(time, feature')``.
+    """Aggregate a time/point/feature cloud into fixed-width sequence features.
 
-    Each frame is pooled over the point axis with a fixed set of statistics so RFNet
-    can consume MM-Fi mmWave point clouds without pretending they are ADC tensors.
+    Each frame is pooled over valid points with the configured statistics. The
+    output feature width equals input feature width times the number of statistics.
     """
 
     def __init__(
@@ -135,6 +187,18 @@ class PointStatsSequence(BaseTransform):
         feature_axis: str = "feature",
         stats: tuple[str, ...] = ("mean", "max", "std"),
     ) -> None:
+        """Configure per-frame point-cloud statistics.
+
+        Args:
+            time_axis (str, optional): Frame axis. Default: ``"time"``.
+            point_axis (str, optional): Variable point axis. Default: ``"point"``.
+            feature_axis (str, optional): Per-point feature axis. Default: ``"feature"``.
+            stats (tuple[str, ...], optional): Nonempty sequence of ``"mean"``, ``"max"``,
+                or population ``"std"`` statistics. Default: ``("mean", "max", "std")``.
+
+        Raises:
+            ValueError: If the statistics list is empty or contains an unsupported name.
+        """
         super().__init__()
         if not stats:
             raise ValueError("stats must not be empty")
@@ -148,13 +212,16 @@ class PointStatsSequence(BaseTransform):
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require the configured time, point, and feature axes."""
         return AxisContract(required_axes=[self.time_axis, self.point_axis, self.feature_axis])
 
     @property
     def output_contract(self) -> AxisContract:
+        """Remove points and retain a new concatenated feature axis."""
         return AxisContract()
 
     def expected_output_schema(self, input_rt: RadioTensor) -> AxisSchema:
+        """Infer remaining axes followed by time and the pooled ``feature`` axis."""
         axis_names = list(input_rt.axis_schema.axes)
         remaining = [
             idx
@@ -171,16 +238,30 @@ class PointStatsSequence(BaseTransform):
         return AxisSchema(tuple(new_axes), axis_metadata=axis_metadata)
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Pool valid points per frame and concatenate statistics in configured order.
+
+        Args:
+            x (RadioTensor): Point cloud with optional ``metadata.extra["point_counts"]``
+                of length T. Counts are clamped to the available point dimension;
+                without counts, every point is used.
+
+        Returns:
+            RadioTensor: Contiguous float32 real data shaped
+                ``(*remaining_sizes, T, F * len(stats))``. Complex imaginary parts
+                are discarded. Empty point
+                frames produce zeros. Metadata is copied and dependent point/feature
+                coordinates replaced with a feature index coordinate.
+
+        Raises:
+            ValueError: If point-count length differs from the time-axis length.
+        """
 
         axis_names = list(x.axis_schema.axes)
         time_idx = x.get_axis_index(self.time_axis)
         point_idx = x.get_axis_index(self.point_axis)
         feature_idx = x.get_axis_index(self.feature_axis)
         remaining = [
-            idx
-            for idx in range(len(axis_names))
-            if idx not in {time_idx, point_idx, feature_idx}
+            idx for idx in range(len(axis_names)) if idx not in {time_idx, point_idx, feature_idx}
         ]
 
         perm = remaining + [time_idx, point_idx, feature_idx]
@@ -193,9 +274,7 @@ class PointStatsSequence(BaseTransform):
         time_steps = int(data.shape[-3])
         point_dim = int(data.shape[-2])
         feature_dim = int(data.shape[-1])
-        flat = data.reshape(-1, time_steps, point_dim, feature_dim)
-
-        if point_dim == 0:
+        if data.numel() == 0:
             pooled_feature_dim = feature_dim * len(self.stats)
             pooled_shape = (*leading_shape, time_steps, pooled_feature_dim)
             if not leading_shape:
@@ -211,26 +290,31 @@ class PointStatsSequence(BaseTransform):
                 "Pooled point-cloud feature axis",
             )
             metadata = x.metadata.copy()
-            metadata.coords.pop(self.point_axis, None)
-            metadata.set_coord("feature", np.arange(pooled_feature_dim), unit="index")
-            metadata.transforms.append(
-                TransformRecord(
-                    name="PointStatsSequence",
-                    params={
-                        "time_axis": self.time_axis,
-                        "point_axis": self.point_axis,
-                        "feature_axis": self.feature_axis,
-                        "stats": list(self.stats),
-                    },
-                    timestamp=time.time(),
-                )
+            metadata.drop_coords_for_axes(
+                (self.point_axis, self.feature_axis),
+                "PointStatsSequence pools and concatenates statistics",
             )
+            metadata.set_coord("feature", np.arange(pooled_feature_dim), unit="index")
+            if is_tracking_meta():
+                metadata.transforms.append(
+                    TransformRecord(
+                        name="PointStatsSequence",
+                        params={
+                            "time_axis": self.time_axis,
+                            "point_axis": self.point_axis,
+                            "feature_axis": self.feature_axis,
+                            "stats": list(self.stats),
+                        },
+                        timestamp=time.time(),
+                    )
+                )
             return RadioTensor(
                 pooled,
                 AxisSchema(tuple(new_axes), axis_metadata=axis_metadata),
                 metadata,
             )
 
+        flat = data.reshape(-1, time_steps, point_dim, feature_dim)
         raw_point_counts = x.metadata.extra.get("point_counts")
         if raw_point_counts is None:
             counts = torch.full((time_steps,), point_dim, dtype=torch.long, device=flat.device)
@@ -247,38 +331,29 @@ class PointStatsSequence(BaseTransform):
                 )
             counts = counts.clamp(min=0, max=point_dim)
 
-        mask = (
-            torch.arange(point_dim, device=flat.device)
-            .view(1, 1, point_dim, 1)
-            .expand(flat.shape[0], time_steps, point_dim, 1)
-        ) < counts.view(1, time_steps, 1, 1)
-        valid = mask.expand_as(flat)
-        safe_counts = counts.clamp(min=1).view(1, time_steps, 1)
-
-        masked = torch.where(valid, flat, torch.zeros_like(flat))
-        mean = masked.sum(dim=2) / safe_counts
-
-        neg_inf = torch.full_like(flat, float("-inf"))
-        max_values = torch.where(valid, flat, neg_inf).amax(dim=2)
-        max_values = torch.where(
-            counts.view(1, time_steps, 1) > 0,
-            max_values,
-            torch.zeros_like(max_values),
-        )
-
-        second_moment = (masked * masked).sum(dim=2) / safe_counts
-        variance = (second_moment - (mean * mean)).clamp_min(0.0)
-        std = torch.sqrt(variance)
-
-        pooled_parts: list[torch.Tensor] = []
-        for stat in self.stats:
-            if stat == "mean":
-                pooled_parts.append(mean)
-            elif stat == "max":
-                pooled_parts.append(max_values)
-            elif stat == "std":
-                pooled_parts.append(std)
-        pooled = torch.cat(pooled_parts, dim=-1).contiguous()
+        # Reduce each valid frame with the same shape as an unpadded frame.
+        # Including masked padding changes float32 reduction order; computing
+        # variance from second moments also loses small motions at large offsets.
+        point_counts = counts.tolist()
+        pooled_batches: list[torch.Tensor] = []
+        for sequence in flat:
+            pooled_frames: list[torch.Tensor] = []
+            for frame, count in zip(sequence, point_counts, strict=True):
+                if count == 0:
+                    pooled_frames.append(frame.new_zeros(feature_dim * len(self.stats)))
+                    continue
+                points = frame[:count].contiguous()
+                parts: list[torch.Tensor] = []
+                for stat in self.stats:
+                    if stat == "mean":
+                        parts.append(points.mean(dim=0))
+                    elif stat == "max":
+                        parts.append(points.amax(dim=0))
+                    elif stat == "std":
+                        parts.append(points.std(dim=0, correction=0))
+                pooled_frames.append(torch.cat(parts, dim=-1))
+            pooled_batches.append(torch.stack(pooled_frames))
+        pooled = torch.stack(pooled_batches)
 
         if leading_shape:
             pooled = pooled.reshape(*leading_shape, time_steps, pooled.shape[-1])
@@ -292,22 +367,29 @@ class PointStatsSequence(BaseTransform):
         axis_metadata["feature"] = AxisMetadata("feature", None, "Pooled point-cloud feature axis")
 
         metadata = x.metadata.copy()
-        metadata.coords.pop(self.point_axis, None)
-        metadata.set_coord("feature", np.arange(int(pooled.shape[-1])), unit="index")
-        metadata.transforms.append(
-            TransformRecord(
-                name="PointStatsSequence",
-                params={
-                    "time_axis": self.time_axis,
-                    "point_axis": self.point_axis,
-                    "feature_axis": self.feature_axis,
-                    "stats": list(self.stats),
-                },
-                timestamp=time.time(),
-            )
+        metadata.drop_coords_for_axes(
+            (self.point_axis, self.feature_axis),
+            "PointStatsSequence pools and concatenates statistics",
         )
+        metadata.set_coord("feature", np.arange(int(pooled.shape[-1])), unit="index")
+        if is_tracking_meta():
+            metadata.transforms.append(
+                TransformRecord(
+                    name="PointStatsSequence",
+                    params={
+                        "time_axis": self.time_axis,
+                        "point_axis": self.point_axis,
+                        "feature_axis": self.feature_axis,
+                        "stats": list(self.stats),
+                    },
+                    timestamp=time.time(),
+                )
+            )
         return RadioTensor(
             pooled,
             AxisSchema(tuple(new_axes), axis_metadata=axis_metadata),
             metadata,
         )
+
+
+__all__ = ["PointStatsSequence", "ToSequence"]

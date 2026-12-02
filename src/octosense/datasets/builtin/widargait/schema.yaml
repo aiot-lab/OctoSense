@@ -1,27 +1,66 @@
 schema_version: 1
 dataset_id: widargait
 fields:
-  summary: Gait identification dataset derived from the Widar3 release channels.
-  rf_profile:
-    modality: wifi
-    center_freq_hz: 5180000000.0
-    bandwidth_hz: 20000000.0
-    nominal_sample_rate_hz: 1000.0
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      user_id: subject_id
+      rep_id: repeat_id
+      direction: walking_direction
+      upstream_empty_count: upstream_empty_file_count
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+  source_issue_metadata:
+    source_status: Local observation only; empty, partially_empty, missing, partially_missing, present or uninspected. Present means nonzero bytes, not decoded or validated.
+    source_bytes: Observed byte count when available; null means not inspected or missing.
+    upstream_source_status: Known published empty source, partially_empty for mixed nodes, or not_recorded. This does not assert the current local copy is empty.
+    upstream_source_evidence: Known source identities and dated evidence. publisher_archive_entry_size and publisher_tree_entry_size are explicit publisher size declarations; independent_publisher_payload is a separately downloaded payload observation.
+    source_declared_bytes: Optional ordered sizes from an existing source manifest; not a local file observation.
+    inspection_scope: Ordinary sources are not newly scanned; known defect candidates use cached stat per dataset construction. Gait retains sizes already collected during discovery.
+  summary: Original GaitID/GaitSense Intel 5300 CSI receiver recordings with source
+    identity labels.
   variant_policy:
     selection_contract: explicit_binding
   signal_profile:
     signal_modality: wifi
     device_type: IWL5300
     capture_device: IWL5300
-    processed_reader_id: WidarGait-CSI_Processed
     axis_schema:
-      - time
-      - subc
-      - tx
-      - rx
+    - time
+    - subc
+    - tx
+    - rx
     fixed_dims:
       subc: 30
       tx: 1
       rx: 3
+    reader_id: wifi/iwl5300
   label_semantics:
     kind: user_id
+  evaluation_profiles:
+  - id: raw-csi
+    selectors:
+      modality: wifi
+      variant:
+      - full
+      representation: raw_csi
+    expected:
+      signal_modality: wifi
+      capture_device: IWL5300
+      reader_id: wifi/iwl5300
+      axis_schema:
+      - time
+      - subc
+      - tx
+      - rx
+      fixed_dims:
+        subc: 30
+        tx: 1
+        rx: 3
+      coord_units:
+        time: s
+        subc: index
+    basis: Original DAT decoder returns all captured frames and file timestamps; no
+      duration filter or signal preprocessing is applied.

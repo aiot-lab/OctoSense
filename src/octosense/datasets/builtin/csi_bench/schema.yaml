@@ -1,29 +1,56 @@
 schema_version: 1
 dataset_id: csi_bench
 fields:
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      split/default: split
+      user: subject_id
+      id: record_id
+      Difficulty: difficulty
+      deplyoment: deployment
+      c_freq: frequency_band
+      session: session_id
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
   summary: Multi-task WiFi sensing benchmark dataset.
   rf_profile:
     modality: wifi
     center_freq_hz:
-    bandwidth_hz: 20000000.0
+    bandwidth_hz:
     nominal_sample_rate_hz:
   rf_profile_value_contract:
     nullable_fields:
-      - center_freq_hz
-      - nominal_sample_rate_hz
+    - center_freq_hz
+    - bandwidth_hz
+    - nominal_sample_rate_hz
   signal_profile:
     signal_modality: wifi
     device_type: WiFi CSI
-    reader_id_prefix: wifi/csi_bench_h5
+    reader_id_prefix: csi_bench/h5
     capture_device_fallback: WiFi Device
     coord_units:
       time: index
       feature: index
   storage_layout:
     root_candidates:
-      - .
-      - CSI-Bench-Real-WiFi-Sensing-Benchmark/csi-bench-dataset
-      - csi-bench-dataset
+    - .
+    - CSI-Bench-Real-WiFi-Sensing-Benchmark/csi-bench-dataset
+    - csi-bench-dataset
     task_probe_subdir: FallDetection
   label_semantics:
     kind: task_specific
+  evaluation_profiles:
+  - id: csi-bench-h5
+    selectors:
+      modality: wifi
+      variant:
+      - full
+      representation: csi_amp
+    expected:
+      signal_modality: wifi
+      reader_id: csi_bench/h5
+    basis: All official CSI-Bench HDF5 sample payloads store amplitude arrays under CSI_amps
+      and are read via the dataset-owned CSI-Bench H5 decoder without preprocessing.

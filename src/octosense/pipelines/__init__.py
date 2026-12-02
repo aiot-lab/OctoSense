@@ -1,10 +1,6 @@
-"""Canonical public surface for ``octosense.pipelines``.
+"""Component training and inference for initialized PyTorch models."""
 
-Users should enter this package through ``pipelines.load(...)`` or
-``pipelines.infer(...)``. Internal assembly helpers under ``builder.py`` and
-``dataloading/`` are not part of the top-level public API.
-"""
+from octosense.pipelines.execution.component_train import train
+from octosense.pipelines.execution.infer import infer
 
-from octosense.pipelines.api import infer, load
-
-__all__ = ["infer", "load"]
+__all__ = ["infer", "train"]
