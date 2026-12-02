@@ -1,0 +1,77 @@
+{
+  "pair_key": "octonet_mmwave_resnet18",
+  "dataset": "octonet",
+  "modality": "mmwave",
+  "task_kind": "classification",
+  "split": {
+    "name": "octonet_v2_seeded_70_10_20",
+    "variant": "full",
+    "sensor": "fmcw",
+    "representation": "point_cloud",
+    "scheme": "random",
+    "task": "activity",
+    "task_id": "classification/activity",
+    "seed": 41,
+    "ratios": [0.7, 0.1, 0.2],
+    "users": [1, 2, 3, 4, 5, 6, 7, 111, 102, 104, 101, 108],
+    "activities": [
+      "sit",
+      "walk",
+      "bow",
+      "drawzigzag",
+      "dance",
+      "drawcircleclockwise",
+      "falldown",
+      "jump",
+      "kicksomeone",
+      "pushsomeone"
+    ],
+    "node_ids": [1, 2, 3, 4, 5],
+    "target_time": 54,
+    "target_points": 150,
+    "num_classes": 10
+  },
+  "seed": 41,
+  "epochs": 100,
+  "batch_size": 32,
+  "optimizer": "AdamW",
+  "lr": 0.001,
+  "weight_decay": 0.004,
+  "optimizer_params": {"betas": [0.9, 0.99]},
+  "scheduler": "warmup_cosine",
+  "scheduler_params": {"warmup_epochs": 10, "total_epochs": 100, "step": "per_epoch", "cosine_horizon": "total"},
+  "loss": "cross_entropy",
+  "loss_params": {},
+  "early_stopping": {"monitor": "val_loss", "mode": "min", "patience": 100},
+  "checkpoint": "best",
+  "drop_last": true,
+  "primary_metric": "accuracy",
+  "primary_metric_split": "test",
+  "input_shape": [20, 54, 150],
+  "with_model": {
+    "id": "resnet18",
+    "overrides": {
+      "in_channels": 20,
+      "num_classes": 10
+    }
+  },
+  "reference_model": {
+    "module": "resnet18",
+    "factory": "build_resnet18",
+    "kwargs": {
+      "in_channels": 20,
+      "num_classes": 10
+    }
+  },
+  "state_dict_prefix": "model.",
+  "paper": {
+    "first_batch_wo": 0.32,
+    "first_batch_w": 0.32,
+    "epoch_wo": 17.52,
+    "epoch_w": 17.68,
+    "mem_wo": 0.45,
+    "mem_w": 0.45,
+    "lloc_wo": 96,
+    "lloc_w": 10
+  }
+}
