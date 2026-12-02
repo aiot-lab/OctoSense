@@ -52,5 +52,6 @@ run = octo.pipelines.train(
     scheduler_params=cfg["scheduler_params"],
     early_stopping=cfg["early_stopping"],
     checkpoint=cfg["checkpoint"],
+    **args.colab_train_options,
 )
 harness.record_octosense_run(args, cfg, run, initial_state_sha256=initial_state_sha256)

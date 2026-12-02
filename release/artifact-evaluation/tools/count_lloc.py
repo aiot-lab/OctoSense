@@ -38,6 +38,7 @@ ORCHESTRATION_CALLEES = {
     "argparse.ArgumentParser",
     "bool",
     "callable",
+    "clock.before_evaluation",
     "dataclass",
     "datetime.now",
     "dict",

@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from candidate_runtime import archive_receipt_payload, identify_candidate  # noqa: E402
+from colab_events import EVENT_PATH, EVENT_STREAM, follow_events, log_event  # noqa: E402
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
 _HEAD_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
@@ -152,9 +154,17 @@ def _candidate_module(nb: Any, candidate: str) -> str | None:
 
 def _write_status(status_path: Path, payload: dict[str, Any]) -> None:
     status_path.parent.mkdir(parents=True, exist_ok=True)
-    status_path.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=status_path.parent, prefix=".batch-status-", delete=False
+    ) as stream:
+        pending = Path(stream.name)
+        try:
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+            stream.close()
+            pending.replace(status_path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def _sha256(path: Path) -> str:
@@ -187,19 +197,40 @@ def _expected_pairs(notebook: Path) -> list[str]:
     return []
 
 
-def _progress(completed: int, total: int, label: str) -> None:
+def _preserve_failure(entry: dict[str, Any], local_output: Path, diagnostics: Path) -> None:
+    diagnostics.mkdir(parents=True, exist_ok=True)
+    (diagnostics / "batch_failure.json").write_text(
+        json.dumps(entry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    if local_output.is_dir() and not local_output.is_symlink():
+        for source in local_output.rglob("*"):
+            if (
+                source.suffix in {".json", ".log"} and source.is_file()
+                and not source.is_symlink() and source.stat().st_size <= 8 * 1024 * 1024
+            ):
+                target = diagnostics / "local_outputs" / source.relative_to(local_output)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+
+
+def _progress(completed: int, total: int, label: str, event: dict[str, Any] | None = None) -> None:
     if os.environ.get("OCTOSENSE_PROGRESS_JSON") == "1":
-        print(
+        sys.stdout.write(
             "@@OCTOSENSE_PROGRESS@@ "
             + json.dumps(
                 {
                     "completed": completed,
                     "total": total,
                     "label": label,
+                    "event": event,
                 }
-            ),
-            flush=True,
+            )
+            + "\n"
         )
+        sys.stdout.flush()
+    elif event:
+        if event["kind"] != "heartbeat":
+            log_event(event)
     else:
         filled = 20 * completed // total
         print(f"[{'#' * filled}{'-' * (20 - filled)}] {completed}/{total} {label}", flush=True)
@@ -216,7 +247,16 @@ def run_batch(
     clean_extracted: bool = True,
     include_error_detection: bool = False,
     include_paired: bool = False,
+    run_mode: str | None = None,
+    epochs: int | None = None,
 ) -> dict[str, Any]:
+    if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full"):
+        raise ValueError(f"Unknown notebook run mode: {run_mode}")
+    if epochs is not None and (type(epochs) is not int or epochs <= 0):
+        raise ValueError("Epochs must be a positive integer.")
+    if run_mode == "paper_full" and epochs is not None:
+        raise ValueError("Paper protocol mode uses each experiment's recorded epochs.")
+    run_config = {"run_mode": run_mode, "epochs": epochs}
     candidate_root = candidate_root.resolve()
     notebooks_dir = notebooks_dir.resolve()
     if (
@@ -240,9 +280,18 @@ def run_batch(
     if status_path.is_file():
         try:
             old = json.loads(status_path.read_text(encoding="utf-8"))
-            if old.get("candidate_sha256") == candidate:
+            if (
+                old.get("candidate_sha256") == candidate
+                and old.get("run_config", run_config) == run_config
+            ):
                 for item in old.get("runs", []):
-                    if isinstance(item, dict) and item.get("dataset_id"):
+                    if (
+                        isinstance(item, dict) and item.get("dataset_id")
+                        and (
+                            item.get("run_config") == run_config
+                            or (run_mode is None and epochs is None and "run_config" not in item)
+                        )
+                    ):
                         previous_runs[str(item["dataset_id"])] = item
         except Exception:
             pass
@@ -271,6 +320,25 @@ def run_batch(
     if not queue:
         raise ValueError(f"No notebooks matched --datasets={selected_datasets!r}")
 
+    print(f"Run plan: {' → '.join(ds_id for _, ds_id in queue)}", flush=True)
+    print(
+        f"Epochs: {epochs if epochs is not None else 'per-experiment settings'} | "
+        f"Table 2: {'enabled' if include_paired else 'disabled'} | Results: {results_dir}",
+        flush=True,
+    )
+    if run_mode is not None and Path("/content/drive/MyDrive").is_dir():
+        archives = Path(
+            os.environ.get("OCTOSENSE_DRIVE_DATASET_ROOT")
+            or "/content/drive/MyDrive/OctoSense/datasets"
+        )
+        missing = [
+            ds_id for _, ds_id in queue
+            if ds_id != "semantic_error_detection" and not (archives / f"{ds_id}.tar.zst").is_file()
+        ]
+        if missing:
+            print(f"Unreadable or missing archives in {archives}: {', '.join(missing)}. "
+                  "Check the shared OctoSense shortcut and Drive access.", flush=True)
+
     child_env = dict(
         os.environ,
         MPLBACKEND="Agg",
@@ -278,9 +346,13 @@ def run_batch(
         OCTOSENSE_CANDIDATE_SHA256=candidate,
         OCTOSENSE_RESULTS_DIR=str(results_dir),
         OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
+        OCTOSENSE_COLAB_RUN_MODE=run_mode or "",
+        OCTOSENSE_COLAB_EPOCHS=str(epochs) if epochs is not None else "",
     )
     child_env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    child_env.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
     child_env.pop("PYTHONPATH", None)
+    child_env.pop(EVENT_STREAM, None)
 
     started_at = datetime.now(UTC).isoformat()
     runs_by_id: dict[str, dict[str, Any]] = dict(previous_runs)
@@ -299,6 +371,7 @@ def run_batch(
             "candidate_sha256": candidate,
             "candidate_wheel": wheel.name if wheel else None,
             "include_paired": include_paired,
+            "run_config": run_config,
             "passed": sum(1 for v in all_runs if v.get("status") == "passed"),
             "failed": sum(1 for v in all_runs if v.get("status") != "passed"),
             "selected_passed": sum(1 for v in selected_runs if v.get("status") == "passed"),
@@ -332,6 +405,7 @@ def run_batch(
                 or payload.get("run_id") != run_id
                 or payload.get("candidate_sha256") != candidate
                 or payload.get("status") != "completed"
+                or (epochs is not None and payload.get("epochs") != epochs)
                 or not all(
                     payload.get(key) is True
                     for key in (
@@ -346,8 +420,16 @@ def run_batch(
             arms = payload.get("arms")
             if not isinstance(arms, dict) or any(
                 not isinstance(arms.get(lane), dict) or arms[lane].get("status") != "completed"
+                or (epochs is not None and arms[lane].get("epochs") != epochs)
                 for lane in ("octosense", "official")
             ):
+                return None
+        else:
+            if run_mode is not None and (
+                payload.get("run_mode") != run_mode or payload.get("run_id") != run_id
+            ):
+                return None
+            if epochs is not None and payload.get("epochs") != epochs:
                 return None
         return payload
 
@@ -372,7 +454,9 @@ def run_batch(
                     / "release/artifact-evaluation/pairs/_neutral/protocol"
                     / f"{pair}.json"
                 )
-                epochs = json.loads(protocol_path.read_text())["epochs"]
+                expected_epochs = epochs
+                if expected_epochs is None:
+                    expected_epochs = json.loads(protocol_path.read_text())["epochs"]
                 arms = payload["pairs"][pair]
                 if arms["with_octosense"].get("batch_size") != arms["without_octosense"].get(
                     "batch_size"
@@ -383,7 +467,7 @@ def run_batch(
                     result = Path(record["result_file"]).resolve()
                     if (
                         record.get("status") != "completed"
-                        or record.get("epochs") != epochs
+                        or record.get("epochs") != expected_epochs
                         or type(record.get("batch_size")) is not int
                         or record["batch_size"] <= 0
                         or not result.is_relative_to(results_dir / ds_id / "paired_ae")
@@ -394,6 +478,7 @@ def run_batch(
         except (OSError, ValueError, TypeError, KeyError, SyntaxError):
             return None
 
+    _progress(0, len(queue), "Preparing batch")
     for pos, (nb_name, ds_id) in enumerate(queue, 1):
         nb_path = notebooks_dir / nb_name
         ds_results_dir = results_dir / ds_id
@@ -412,6 +497,7 @@ def run_batch(
                 # Legacy receipts are rerun: never sign artifacts left by an older run.
                 reusable = (
                     previous.get("notebook") == nb_name
+                    and previous.get("paired_requested", False) == paired_required
                     and previous.get("executed_notebook") == str(executed)
                     and previous_summary in existing_summaries
                     and previous.get("source_notebook_sha256") == _sha256(nb_path)
@@ -498,18 +584,21 @@ def run_batch(
         print(f"\n{'=' * 72}", flush=True)
         print(f"[{pos}/{len(queue)}] RUNNING {nb_name} (dataset={ds_id})", flush=True)
         print(f"{'=' * 72}", flush=True)
-        _progress(pos - 1, len(queue), f"{nb_name} — starting")
+        starting = {"kind": "phase", "label": "Starting notebook", "elapsed": 0}
+        _progress(pos - 1, len(queue), nb_name, starting)
 
+        run_id = uuid4().hex
         runs_by_id[ds_id] = {
             "dataset_id": ds_id,
             "notebook": nb_name,
             "status": "running",
             "started_at": datetime.now(UTC).isoformat(),
+            "run_id": run_id,
+            "run_config": run_config,
         }
         _write_status(status_path, _build_status_payload(current=ds_id))
 
         t0 = time.perf_counter()
-        run_id = uuid4().hex
         child_env["OCTOSENSE_RUN_ID"] = run_id
         source_notebook_sha256 = _sha256(nb_path)
         nb = nbformat.read(str(nb_path), as_version=4)
@@ -518,7 +607,11 @@ def run_batch(
                 cell.outputs = []
                 cell.execution_count = None
 
-        def report_cell(*, cell, cell_index, pos=pos, nb_name=nb_name):
+        def update_progress(event, *, started=t0, completed=pos - 1, label=nb_name):
+            event = dict(event, elapsed=int(time.perf_counter() - started))
+            _progress(completed, len(queue), label, event)
+
+        def report_cell(*, cell, cell_index, update=update_progress):
             title = next(
                 (
                     line.removeprefix("# @title").strip()
@@ -527,7 +620,7 @@ def run_batch(
                 ),
                 f"cell {cell_index + 1}",
             )
-            _progress(pos - 1, len(queue), f"{nb_name} — {title}")
+            update({"kind": "phase", "label": title})
 
         client = NotebookClient(
             nb,
@@ -546,9 +639,16 @@ def run_batch(
         ]
         fatal_exc: str | None = None
         try:
-            client.execute(
-                cwd="/content" if Path("/content").is_dir() else str(results_dir), env=child_env
-            )
+            with tempfile.TemporaryDirectory(prefix="octosense-colab-") as temporary:
+                events = Path(temporary) / "events.jsonl"
+                env = dict(child_env, **{EVENT_PATH: str(events)})
+                def heartbeat(update=update_progress):
+                    update({"kind": "heartbeat"})
+
+                with follow_events(events, update_progress, heartbeat):
+                    client.execute(
+                        cwd="/content" if Path("/content").is_dir() else str(results_dir), env=env
+                    )
         except Exception as exc:
             fatal_exc = f"{type(exc).__name__}: {exc}"
 
@@ -604,6 +704,7 @@ def run_batch(
             "error": err_info or ({"fatal": fatal_exc} if fatal_exc else missing_summary_err),
             "stdout_tail": _extract_last_stdout(nb),
             "paired_requested": paired_required,
+            "run_config": run_config,
         }
         if paired_payload is not None:
             entry["paired_summary"] = paired_payload
@@ -613,24 +714,19 @@ def run_batch(
             entry["summary_sha256"] = _sha256(summary_files[-1])
         runs_by_id[ds_id] = entry
 
-        if clean_extracted:
-            for local_dir in (Path("/content/datasets") / ds_id, Path("/content/outputs") / ds_id):
-                if local_dir.exists():
-                    shutil.rmtree(local_dir, ignore_errors=True)
-                    print(f"[CLEAN] Removed {local_dir}", flush=True)
+        local_output = Path("/content/outputs") / ds_id
+        diagnostics_saved = True
+        if status == "failed":
+            diagnostics = ds_results_dir / "diagnostics" / run_id
+            try:
+                _preserve_failure(entry, local_output, diagnostics)
+                entry["diagnostics"] = str(diagnostics)
+            except OSError as exc:
+                diagnostics_saved = False
+                entry["diagnostics_error"] = str(exc)
 
-        free_gb = shutil.disk_usage("/content" if Path("/content").exists() else ".").free / (
-            1024.0**3
-        )
-        entry["free_disk_gb_after"] = round(free_gb, 1)
-
-        final_payload = _build_status_payload(current=None)
-        _write_status(status_path, final_payload)
-        print(
-            f"[{pos}/{len(queue)}] {status.upper()} {nb_name} "
-            f"in {elapsed:.1f}s | free_disk={free_gb:.1f} GB",
-            flush=True,
-        )
+        _write_status(status_path, _build_status_payload(current=None))
+        print(f"[{pos}/{len(queue)}] {status.upper()} {nb_name} in {elapsed:.1f}s", flush=True)
         if err_info:
             print(
                 f"  ERROR cell={err_info['cell_index']} "
@@ -638,7 +734,30 @@ def run_batch(
                 flush=True,
             )
         if status == "passed":
-            print(f"  Summary: {entry['summary_file']}", flush=True)
+            print(f"  Saved to Drive: {entry['summary_file']}", flush=True)
+        elif diagnostics_saved:
+            print(f"  Diagnostics: {entry['diagnostics']}", flush=True)
+        else:
+            print(
+                f"  Could not save diagnostics; keeping {local_output}: "
+                f"{entry['diagnostics_error']}",
+                flush=True,
+            )
+
+        if clean_extracted:
+            for local_dir in (Path("/content/datasets") / ds_id, local_output):
+                if not local_dir.exists() or (local_dir == local_output and not diagnostics_saved):
+                    continue
+                try:
+                    shutil.rmtree(local_dir)
+                except OSError as exc:
+                    print(f"  Local cleanup failed for {local_dir}: {exc}", flush=True)
+                else:
+                    print(f"  Removed local temporary files in {local_dir}", flush=True)
+
+        filesystem = "/content" if Path("/content").exists() else "."
+        entry["free_disk_gb_after"] = round(shutil.disk_usage(filesystem).free / 1024.0**3, 1)
+        _write_status(status_path, _build_status_payload(current=None))
         _progress(pos, len(queue), f"{nb_name} — {status}")
 
     _write_status(status_path, _build_status_payload(current=None))
@@ -677,6 +796,10 @@ def main() -> int:
     parser.add_argument("--keep-extracted", action="store_true", default=False)
     parser.add_argument("--include-error-detection", action="store_true", default=False)
     parser.add_argument("--include-paired", action="store_true", default=False)
+    parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full"))
+    parser.add_argument(
+        "--epochs", type=int, help="Positive epoch budget applied to all selected training runs"
+    )
     args = parser.parse_args()
 
     result = run_batch(
@@ -689,6 +812,8 @@ def main() -> int:
         clean_extracted=not args.keep_extracted,
         include_error_detection=args.include_error_detection,
         include_paired=args.include_paired,
+        run_mode=args.run_mode,
+        epochs=args.epochs,
     )
     print("\n=== BATCH SUMMARY ===", flush=True)
     print(

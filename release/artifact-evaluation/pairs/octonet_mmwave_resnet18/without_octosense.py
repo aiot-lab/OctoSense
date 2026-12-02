@@ -276,7 +276,7 @@ scheduler = torch.optim.lr_scheduler.LambdaLR(
 )
 criterion = nn.CrossEntropyLoss()
 
-clock = harness.Clock(args.device)
+clock = harness.Clock(args.device, progress=args.colab_progress, config=cfg, loaders=loaders)
 best_loss, best_state, bad_epochs = float("inf"), None, 0
 patience = int(cfg["early_stopping"]["patience"])
 
@@ -293,6 +293,7 @@ for _ in range(int(cfg["epochs"])):
         if val_loss < best_loss:
             best_loss, bad_epochs = val_loss, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            clock.best_epoch = len(clock.epoch_times_sec) + 1
         else:
             bad_epochs += 1
         scheduler.step()
@@ -302,6 +303,7 @@ for _ in range(int(cfg["epochs"])):
 if best_state is not None:
     model.load_state_dict(best_state, strict=True)
 _, val_acc, val_count = evaluate(model, loaders["val"], device)
+clock.before_evaluation("test")
 _, test_acc, test_count = evaluate(model, loaders["test"], device)
 
 harness.record_clock(

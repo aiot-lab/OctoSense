@@ -16,10 +16,11 @@ import math
 import os
 import platform
 import random
+import runpy
 import statistics
 import sys
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -85,6 +86,24 @@ def set_determinism(seed: int) -> None:
         torch.cuda.manual_seed_all(int(seed))
 
 
+def _colab_progress(pair_key: str, *, reference: bool) -> Callable[..., None] | None:
+    if not (
+        os.environ.get("OCTOSENSE_COLAB_EVENTS")
+        or os.environ.get("OCTOSENSE_COLAB_EVENT_STREAM") == "1"
+    ):
+        return None
+
+    emit = runpy.run_path(str(AE_ROOT / "tools" / "colab_events.py"))["emit"]
+    arm = "without_octosense" if reference else "with_octosense"
+    arm_label = "Without OctoSense" if reference else "With OctoSense"
+    context = os.environ.get("OCTOSENSE_COLAB_CONTEXT") or f"Table 2 · {pair_key} · {arm_label}"
+
+    def report(kind: str, label: str, **details: Any) -> None:
+        emit(kind, label, context=context, pair=pair_key, arm=arm, **details)
+
+    return report
+
+
 def setup(
     pair_key: str,
     argv: Sequence[str] | None = None,
@@ -124,6 +143,11 @@ def setup(
         if int(args.epochs) <= 0:
             raise ValueError(f"--epochs must be positive, got {args.epochs}")
         cfg["epochs"] = int(args.epochs)
+        if cfg["scheduler"] == "warmup_cosine":
+            scheduler_params = cfg["scheduler_params"]
+            scheduler_params["total_epochs"] = max(
+                int(scheduler_params["total_epochs"]), cfg["epochs"]
+            )
     if args.batch_size is not None:
         if int(args.batch_size) <= 0:
             raise ValueError(f"--batch-size must be positive, got {args.batch_size}")
@@ -131,6 +155,11 @@ def setup(
 
     set_determinism(int(cfg["seed"]))
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    args.colab_progress = _colab_progress(pair_key, reference=reference)
+    args.colab_train_options = {}
+    if args.colab_progress is not None:
+        args.colab_train_options["progress"] = args.colab_progress
+        args.colab_progress("phase", "Preparing Table 2 inputs", stage="preparing")
     return args, cfg
 
 
@@ -187,11 +216,35 @@ class Timer:
 class Clock:
     """Synchronized first-batch and per-epoch timer for manual training loops."""
 
-    def __init__(self, device: str | torch.device | None = None) -> None:
+    def __init__(
+        self,
+        device: str | torch.device | None = None,
+        *,
+        progress: Callable[..., None] | None = None,
+        config: Mapping[str, Any] | None = None,
+        loaders: Mapping[str, torch.utils.data.DataLoader[Any]] | None = None,
+    ) -> None:
         self.device = device
         self.first_batch_sec: float | None = None
         self.epoch_times_sec: list[float] = []
+        self.best_epoch: int | None = None
+        self.evaluation_split: str | None = None
+        self.progress = progress
         reset_peak_memory(device)
+        if self.progress is not None:
+            assert config is not None and loaders is not None
+            self.config = config
+            self.loaders = loaders
+            self.epochs = int(config["epochs"])
+            train = loaders["train"]
+            self.batch_total = len(train)
+            self.progress(
+                "line",
+                f"TRAIN · {config['with_model']['id']} · {self.epochs} epochs · "
+                f"batch {train.batch_size} · {config['optimizer']} · base lr {config['lr']:g} · "
+                f"seed {config['seed']} · {device}",
+                stage="training",
+            )
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -203,14 +256,79 @@ class Clock:
             self.first_batch_sec = time.perf_counter() - started
         else:
             yield
+        if self.progress is not None:
+            self.batch_number += 1
+            now = time.monotonic()
+            if now >= self.next_update_at:
+                epoch = len(self.epoch_times_sec) + 1
+                self.progress(
+                    "progress",
+                    f"Training · epoch {epoch}/{self.epochs} · "
+                    f"batch {self.batch_number}/{self.batch_total}",
+                    completed=epoch - 1,
+                    total=self.epochs,
+                    stage="training",
+                    epoch=epoch,
+                    batch=self.batch_number,
+                    batch_total=self.batch_total,
+                )
+                self.next_update_at = now + 5
 
     @contextmanager
     def epoch(self) -> Iterator[None]:
+        epoch = len(self.epoch_times_sec) + 1
+        if self.progress is not None:
+            self.batch_number = 0
+            self.next_update_at = time.monotonic()
+            self.progress(
+                "phase",
+                f"Training · epoch {epoch}/{self.epochs}",
+                completed=epoch - 1,
+                total=self.epochs,
+                stage="training",
+                epoch=epoch,
+            )
         synchronize_device(self.device)
         started = time.perf_counter()
         yield
         synchronize_device(self.device)
         self.epoch_times_sec.append(time.perf_counter() - started)
+        if self.progress is not None:
+            self.progress(
+                "progress",
+                f"Training · epoch {epoch}/{self.epochs} complete",
+                completed=epoch,
+                total=self.epochs,
+                stage="training",
+                epoch=epoch,
+            )
+
+    def before_evaluation(self, split: str, *, inside_last_epoch: bool = False) -> None:
+        if self.progress is None:
+            return
+        completed = len(self.epoch_times_sec)
+        if completed < self.epochs and not inside_last_epoch:
+            self.progress(
+                "line",
+                f"Stopped after {completed}/{self.epochs} epochs · early stopping",
+                stage="training",
+            )
+        if inside_last_epoch and completed + 1 != self.epochs:
+            return
+        name = "TEST" if split == "test" else "EVAL"
+        stage = "testing" if split == "test" else "evaluation"
+        self.evaluation_split = split
+        loader = self.loaders[split]
+        checkpoint_epoch = self.best_epoch or (completed + int(inside_last_epoch))
+        self.progress(
+            "line",
+            f"{name} · {split} split · {len(loader.dataset):,} split samples · "
+            f"batch {loader.batch_size} · {self.config['checkpoint']} checkpoint, "
+            f"epoch {checkpoint_epoch} · "
+            f"{self.config['primary_metric']} · {self.device}",
+            stage=stage,
+        )
+        self.progress("phase", f"Evaluating {split} split", completed=0, total=1, stage=stage)
 
 
 def summarize_epoch_times(epoch_times_sec: Sequence[float]) -> dict[str, float | None]:
@@ -406,7 +524,13 @@ def record(
         "arm": str(arm),
         "seed": int(cfg["seed"]),
         "epochs": int(cfg["epochs"]),
+        "actual_epochs_completed": len(epoch_list),
+        "termination_reason": (
+            "early_stopping" if len(epoch_list) < cfg["epochs"] else "epoch_budget"
+        ),
         "batch_size": int(cfg["batch_size"]),
+        "scheduler": cfg["scheduler"],
+        "scheduler_params": dict(cfg["scheduler_params"]),
         "protocol_sha256": str(cfg["protocol_sha256"]),
         "initial_state_sha256": initial_state_sha256,
         "split_sample_id_sha256": split_digests,
@@ -449,6 +573,14 @@ def record_clock(
     metrics: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Record a ``without_octosense`` run measured by :class:`Clock`."""
+    if clock.progress is not None and (split := clock.evaluation_split) is not None:
+        clock.progress(
+            "progress",
+            f"Evaluation complete · {split}",
+            completed=1,
+            total=1,
+            stage="testing" if split == "test" else "evaluation",
+        )
     return record(
         args,
         cfg,

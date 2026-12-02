@@ -8,11 +8,23 @@ Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoS
 
 | Goal | Notebook and action | Paper |
 | --- | --- | --- |
-| Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb) and choose **Runtime → Run all**. This includes semantic checks, paired experiments for their recorded training epochs, and both RF-CRATE UWB2 runs. | Section 4, Table 1; Section 5 |
+| Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb), choose the run scope and training budget, then choose **Runtime → Run all**. Choose **Paper protocol** to use the recorded experiment settings. | Section 4, Table 1; Section 5 |
 | Switch datasets and models | In [00_wifi_dataset_model_swap.ipynb](./00_wifi_dataset_model_swap.ipynb), run Cell 1, select a dataset and model in Cell 2, then run Cells 2–5. Repeat Cells 2–5 after changing the selection. | Section 3.3 |
 | Inspect semantic checks | Run [00_semantic_error_detection.ipynb](./00_semantic_error_detection.ipynb) with its default mode and view the report in Cell 5. | Section 5, Fig. 10 |
-| Run paired experiments | Open a dataset notebook marked Table 2 below. Run Cells 1–2, then enable and run **Paired Benchmark Comparison** in Cell 7. With OctoSense runs first, followed by Without OctoSense. | Section 5, Table 2 |
-| Reproduce RF-CRATE | Run [07_operanet.ipynb](./07_operanet.ipynb). It uses UWB2 inputs prepared by OctoSense first, followed by the original preparation. Both routes use the released RF-CRATE trainer. The batch entry already runs this experiment. | Section 5, Published Work Reproduction |
+| Run paired experiments | The batch enables **Run Table 2 paired benchmarks** by default. In a standalone dataset notebook, run Cells 1–2, then enable and run the Table 2 comparison in Cell 7. With OctoSense runs first, followed by Without OctoSense. | Section 5, Table 2 |
+| Reproduce RF-CRATE | Run [07_operanet.ipynb](./07_operanet.ipynb). It uses UWB2 inputs prepared by OctoSense first, followed by the original preparation. Both routes use the released RF-CRATE trainer. The **Full suite** and **Paper protocol** scopes include this experiment. | Section 5, Published Work Reproduction |
+
+## Batch settings
+
+| Run scope | Experiments |
+| --- | --- |
+| **Quick review** | Semantic checks and the OctoNet notebook, including its Table 2 comparison when enabled. |
+| **Full suite** | All ten dataset notebooks, semantic checks, both RF-CRATE UWB2 routes, and the 13 Table 2 comparisons when enabled. |
+| **Paper protocol** | The full experiment set with each experiment's recorded training configuration. |
+
+The global training presets set the epoch budget for trainable experiments. Choose **quickstart** for 1, **fast** for 3 (default), **full** for 30, or **custom** and enter a positive number. **Paper protocol** uses the recorded epochs. `RUN_PAIRED_EXP` controls the Table 2 comparisons for the selected dataset notebooks. Unchecking it skips the Table 2 runs.
+
+The top progress bar tracks the batch. The current dataset below it shows data preparation, the training epoch and batch when available, testing, and report saving. Each dataset has a metadata card; the training and test lines use the effective model and loader settings.
 
 ## Dataset notebooks
 
@@ -45,6 +57,6 @@ The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published arc
 
 ## Find the generated outputs
 
-The batch saves its status in `MyDrive/OctoSense-results/batch_run_status.json` and completed notebook copies in `executed_notebooks/`. Each dataset notebook prints its report location at the end of training. Paired reports are under the dataset's `paired_ae/` directory.
+By default, the batch writes to `MyDrive/OctoSense-results/<scope>/<budget>/`. That directory contains `batch_run_status.json`, `executed_notebooks/`, and the per-dataset results. Each dataset notebook prints the report location before batch cleanup. Paired reports and diagnostic logs are stored under the dataset's `paired_ae/` and `diagnostics/` directories.
 
-RF-CRATE writes its comparison to `MyDrive/OctoSense-results/operanet/rfcrate_uwb2/<run_id>/summary.json`. The semantic-check notebook prints its report path in Cell 5.
+RF-CRATE writes `operanet/rfcrate_uwb2/<run_id>/summary.json` under the results directory. The semantic-check notebook prints its report path in Cell 5.

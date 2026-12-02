@@ -148,7 +148,7 @@ optimizer = torch.optim.Adam(
 )
 criterion = nn.CrossEntropyLoss()
 
-clock = harness.Clock(args.device)
+clock = harness.Clock(args.device, progress=args.colab_progress, config=cfg, loaders=loaders)
 
 for _ in range(int(cfg["epochs"])):
     with clock.epoch():
@@ -160,6 +160,7 @@ for _ in range(int(cfg["epochs"])):
                 loss.backward()
                 optimizer.step()
 
+clock.before_evaluation("test")
 test_acc, test_count = evaluate(model, loaders["test"], device)
 
 harness.record_clock(

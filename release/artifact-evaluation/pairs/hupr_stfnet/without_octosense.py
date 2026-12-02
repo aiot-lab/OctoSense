@@ -133,7 +133,7 @@ scheduler = torch.optim.lr_scheduler.LambdaLR(
 )
 
 bones = torch.tensor(cfg["loss_params"]["bones"], dtype=torch.long, device=device)
-clock = harness.Clock(args.device)
+clock = harness.Clock(args.device, progress=args.colab_progress, config=cfg, loaders=loaders)
 best_loss, best_state, bad_epochs = float("inf"), None, 0
 patience = int(cfg["early_stopping"]["patience"])
 
@@ -150,6 +150,7 @@ for _ in range(int(cfg["epochs"])):
         if val_loss < best_loss:
             best_loss, bad_epochs = val_loss, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            clock.best_epoch = len(clock.epoch_times_sec) + 1
         else:
             bad_epochs += 1
         scheduler.step()
@@ -159,6 +160,7 @@ for _ in range(int(cfg["epochs"])):
 if best_state is not None:
     model.load_state_dict(best_state, strict=True)
 _, val_mpjpe, val_count = evaluate(model, loaders["val"], device, bones)
+clock.before_evaluation("test")
 _, test_mpjpe, test_count = evaluate(model, loaders["test"], device, bones)
 
 harness.record_clock(
