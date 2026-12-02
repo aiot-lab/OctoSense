@@ -6,33 +6,36 @@ from typing import Any
 
 import torch
 
-from octosense.benchmarks.metrics._regression import (
-    as_tensor,
-    reshape_target_like,
-    root_mean_square_error,
-)
-
-
-def _mean_per_joint_position_error(predictions: Any, targets: Any) -> tuple[float, float]:
-    prediction_tensor = as_tensor(predictions)
-    if prediction_tensor is None:
-        return 0.0, 0.0
-    prediction_tensor = prediction_tensor.float()
-    target_tensor = reshape_target_like(prediction_tensor, targets)
-    if target_tensor is None:
-        return 0.0, 0.0
-    if prediction_tensor.ndim == 0:
-        return 0.0, 0.0
-    joint_errors = torch.linalg.vector_norm(prediction_tensor - target_tensor, dim=-1)
-    return float(joint_errors.mean().item()), float(joint_errors.numel())
+from octosense.benchmarks.metrics._regression import regression_error
 
 
 def pose_metrics(predictions: Any, targets: Any) -> dict[str, float]:
-    mpjpe, count = _mean_per_joint_position_error(predictions, targets)
+    """Compute mean joint-vector error and scalar-coordinate RMSE.
+
+    Args:
+        predictions (Any): Tensor or convertible sequence whose last dimension
+            contains each joint's coordinate vector.
+        targets (Any): Matching element count and compatible device; reshaped to
+            prediction shape and converted to float32.
+
+    Returns:
+        dict[str, float]: ``mpjpe`` is the mean last-axis Euclidean norm; ``count``
+            counts those joint vectors. ``rmse`` averages squared scalar-coordinate
+            errors before taking the square root. Errors retain supplied coordinate
+            units, with no alignment or unit conversion. Each observation must
+            supply a joint coordinate vector.
+
+    Raises:
+        RuntimeError: If target shape or device is incompatible.
+    """
+    error = regression_error(predictions, targets)
+    if error.ndim == 0:
+        raise ValueError("Pose predictions require a joint coordinate vector")
+    joint_errors = torch.linalg.vector_norm(error, dim=-1)
     return {
-        "mpjpe": mpjpe,
-        "rmse": root_mean_square_error(predictions, targets),
-        "count": count,
+        "mpjpe": float(joint_errors.mean().item()),
+        "rmse": float(error.square().mean().sqrt().item()),
+        "count": float(joint_errors.numel()),
     }
 
 

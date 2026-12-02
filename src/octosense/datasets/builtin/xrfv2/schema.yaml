@@ -1,16 +1,30 @@
 schema_version: 1
 dataset_id: xrfv2
 fields:
+  metadata_normalization:
+    member_aliases:
+      assigned_split: split
+      split/split: split
+      volunteer_id: subject_id
+      start: source_start_frame
+      end: source_stop_frame
+      action_id: source_action_id
+      action_name: label_name
+      source_file: relative_path
+    dataset_aliases:
+      gestures: label_names
+      modality: modalities
+      layout: source_layout
   summary: XRF V2 WiFi action summarization dataset.
   rf_profile:
     modality: wifi
-    center_freq_hz: 5640000000.0
-    bandwidth_hz: 20000000.0
+    center_freq_hz: null
+    bandwidth_hz: null
   signal_profile:
     signal_modality: wifi
     device_type: Wi-Fi
     capture_device: Wi-Fi
-    reader_id: wifi/xrfv2
+    reader_id: xrfv2/h5
   label_mapping:
     new_mapping:
       0: 0
@@ -47,37 +61,19 @@ fields:
       31: 27
       32: 28
       33: 29
-    id_to_action:
-      0: Stretching
-      1: Pouring Water
-      2: Writing
-      3: Cutting Fruit
-      4: Eating Fruit
-      5: Taking Medicine
-      6: Drinking Water
-      7: Sitting Down
-      8: Turning On/Off Eye Protection Lamp
-      9: Opening/Closing Curtains
-      10: Opening/Closing Windows
-      11: Typing
-      12: Opening Envelope
-      13: Throwing Garbage
-      14: Picking Fruit
-      15: Picking Up Items
-      16: Answering Phone
-      17: Using Mouse
-      18: Wiping Table
-      19: Writing on Blackboard
-      20: Washing Hands
-      21: Using Phone
-      22: Reading
-      23: Watering Plants
-      24: Walking
-      25: Getting Out of Bed
-      26: Standing Up
-      27: Lying Down
-      28: Standing Still
-      29: Lying Still
+    id_to_action: {label_file: activity30-label.yaml, format: id_to_name}
   accepted_layouts:
-    - processed
-    - raw_wwadl_open
+  - raw_wwadl_open
+  evaluation_profiles:
+  - id: default
+    selectors:
+      modality: wifi
+      variant: full
+      representation: csi_amp
+    expected:
+      signal_modality: wifi
+      capture_device: Wi-Fi
+      reader_id: xrfv2/h5
+    basis: src/octosense/datasets/builtin/xrfv2/schema.yaml
+    unverified:
+      device_type: Wi-Fi

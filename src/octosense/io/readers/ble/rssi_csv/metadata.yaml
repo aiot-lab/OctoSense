@@ -1,0 +1,9 @@
+reader_id: ble/rssi_csv
+modality: ble
+device_family: rssi_csv
+reader_class: BLERSSIReader
+hardware_vendor: Generic
+hardware_family: BLE RSSI Scanner
+source_type: csv
+notes:
+  - Expects one row per timestamp, mac_address, channel RSSI observation.

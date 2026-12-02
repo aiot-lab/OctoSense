@@ -1,0 +1,35 @@
+axes: {}
+fields:
+  octo.uwb.field.channel:
+    code: CHANNEL
+    preferred_name: channel
+    category: rf_channel
+    status: stable
+    description: UWB channel identifier associated with one acquisition configuration.
+  octo.uwb.field.pulse_rate:
+    code: PULSE_RATE
+    preferred_name: pulse_rate
+    category: physical_quantity
+    unit: Hz
+    status: stable
+    aliases: [pulse_rate_hz]
+    description: Pulse repetition frequency normalized to Hz.
+tensors:
+  octo.uwb.tensor.cir:
+    code: CIR
+    preferred_name: cir
+    dtype: complex64
+    status: stable
+    axis_semantics:
+      - octo.common.axis.time
+      - octo.common.axis.tap
+      - octo.common.axis.ant
+    description: Canonical ultra-wideband channel impulse response tensor.
+provenance: {}
+representation:
+  octo.uwb.representation.cir_layout:
+    code: CIR_LAYOUT
+    preferred_name: cir_layout
+    category: tensor_layout
+    status: stable
+    description: Canonical UWB CIR layout ordered as time, delay tap, and antenna axes.

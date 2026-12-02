@@ -1,0 +1,9 @@
+task_id: classification/activity
+label_file: activity-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- person_id
+- room_no
+- exp_id

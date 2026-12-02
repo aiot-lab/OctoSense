@@ -1,0 +1,8 @@
+schema_version: 1
+dataset_id: xrfv2
+sources:
+  kaggle_release:
+    kind: kaggle
+    url: https://www.kaggle.com/datasets/anonymous20251/xrfv2dataset
+    filename: xrfv2dataset.zip
+    size: 56634515745

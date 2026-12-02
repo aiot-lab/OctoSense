@@ -69,3 +69,31 @@ fields:
     status: exact
     source_namespace: vendor.nexmon
     description: Broadcom chip identifier decoded from the payload header.
+extensions:
+  fields:
+    octo.wifi.field.chip_type:
+      code: CHIP_TYPE
+      preferred_name: chip_type
+      category: vendor_metadata
+      status: stable
+      description: Hardware chip identifier associated with the capture.
+    octo.wifi.field.core_num:
+      code: CORE_NUM
+      preferred_name: core_num
+      category: vendor_metadata
+      status: stable
+      description: Hardware core index associated with the capture.
+    vendor.nexmon.field.frame_control:
+      code: FRAME_CONTROL
+      preferred_name: frame_control
+      category: vendor_metadata
+      status: vendor_extension
+      source_namespace: vendor.nexmon
+      description: Raw 802.11 frame-control byte retained only as a Nexmon vendor-extension field.
+    vendor.nexmon.field.spatial_stream:
+      code: SPATIAL_STREAM
+      preferred_name: spatial_stream
+      category: vendor_metadata
+      status: vendor_extension
+      source_namespace: vendor.nexmon
+      description: Broadcom spatial-stream selector retained only as a Nexmon vendor-extension field.

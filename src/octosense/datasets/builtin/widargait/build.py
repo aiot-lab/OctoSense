@@ -1,258 +1,195 @@
-"""Builtin owner entry for the WidarGait dataset definition."""
+"""Builtin assembly entry for the WidarGait dataset definition."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
+import os
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...base import (
-    resolve_dataset_root,
-)
-from ...catalog import (
+from octosense.core.describe import DescribeNode
+from octosense.datasets.base import resolve_dataset_root
+from octosense.datasets.card import resolve_sources
+from octosense.datasets.catalog import (
     get_dataset_binding_payload,
-    list_dataset_binding_ids,
+    get_dataset_card,
 )
-from ...core.builder import (
-    DatasetBuildArtifact,
-    DatasetBuildRequest,
+from octosense.datasets.core.manifest import manifest_from_rows
+from octosense.datasets.core.member_fields import metadata_int
+from octosense.datasets.core.packaged_metadata import (
+    acquire_public_or_require_local_root,
+    build_snapshot_view,
+    read_packaged_parquet,
 )
-from ...core.materialization import (
-    artifact_split_payload,
-    build_manifest_backed_view,
-    merge_materialized_split_views,
-)
-from ...core.manifest import manifest_from_rows
-from ...core.task_binding import (
+from octosense.datasets.core.schema import builtin_dataset_metadata
+from octosense.datasets.core.task_binding import (
     canonical_task_semantics,
+    materialize_dataset_target_schema,
     resolve_dataset_task_binding_payload,
-    resolve_materialized_task_identity,
 )
-from .ingest import (
-    WIDARGAIT_BANDWIDTH,
-    WIDARGAIT_CENTER_FREQ,
-    WIDARGAIT_NOMINAL_SAMPLE_RATE,
-    WidarGaitDataset,
-    load_widargait_dataset,
-)
-from .manifest import (
-    _resolve_widargait_split_plan,
-    build_widargait_manifest_plan,
-)
+from octosense.datasets.views.dataset_view import DatasetView
 
-DATASET_ID = "widargait"
+from .ingest import DATASET_ID, OfficialRawDataset, WidarGaitDataset
 
 if TYPE_CHECKING:
     from octosense.datasets.base import DatasetLoadRequest
-    from octosense.datasets.views.dataset_view import DatasetView
+
+_METADATA_DIR = Path(__file__).parent / "metadata"
+_SOURCE_ISSUES_PATH = Path(__file__).parent / "sources" / "source_issues.json"
+_ALLOWED_OPTIONS: frozenset[str] = frozenset()
 
 
-def _resolve_task_binding_contract(binding_id: str | None) -> dict[str, object]:
-    candidate = "" if binding_id in {None, ""} else str(binding_id).strip()
-    available = list_dataset_binding_ids(DATASET_ID, binding_kind="task_binding")
-    if not candidate:
-        supported = ", ".join(available) or "<none>"
-        raise ValueError(
-            "WidarGait requires an explicit task_binding; "
-            "implicit default/singleton fallback is not supported. "
-            f"Supported bindings: {supported}."
-        )
-    if candidate not in available:
-        supported = ", ".join(available) or "<none>"
-        raise ValueError(
-            f"WidarGait task_binding must be one of: {supported}. Received {candidate!r}."
-        )
-    return get_dataset_binding_payload(
+@lru_cache(maxsize=1)
+def _known_empty_source_paths() -> frozenset[str]:
+    payload = json.loads(_SOURCE_ISSUES_PATH.read_text(encoding="utf-8"))
+    return frozenset(
+        str(alias) for entry in payload["entries"] for alias in entry["paths"]
+    )
+
+
+def build_population(request: DatasetLoadRequest) -> DatasetView:
+    """Build the whole unsplit WidarGait DatasetView for the requested stream and task."""
+    card = get_dataset_card(DATASET_ID)
+    if card is None:
+        raise RuntimeError("WidarGait card is unavailable")
+
+    if request.modalities:
+        modality = request.require_single_modality(owner="WidarGait")
+    else:
+        modality = card.default.modality
+
+    unknown_options = sorted(set(request.options) - _ALLOWED_OPTIONS)
+    if unknown_options:
+        raise ValueError(f"Unsupported WidarGait options: {', '.join(unknown_options)}")
+
+    variant = request.variant or card.default.variant
+    representation = str(request.representation or card.default.representation)
+    task = request.task or card.default.task
+
+    resolve_sources(card, variant=variant, modality=modality, representation=representation)
+
+    task_binding = get_dataset_binding_payload(
         DATASET_ID,
-        binding_kind="task_binding",
-        binding_id=candidate,
+        binding_kind="task",
+        binding_id=task,
     )
-
-
-def _artifact_materialization(artifact: DatasetBuildArtifact) -> dict[str, object]:
-    payload = getattr(artifact, "materialization", None)
-    if payload is None:
-        return {}
-    if not isinstance(payload, dict):
-        raise ValueError("WidarGait artifact materialization payload must be a mapping.")
-    return dict(payload)
-
-
-def _materialized_target_schema(
-    binding_payload: dict[str, object],
-    *,
-    task_binding: dict[str, Any],
-    owner: str,
-) -> dict[str, object]:
-    dataset_target_schema = binding_payload.get("dataset_target_schema")
-    resolved_shapes = (
-        dict(dataset_target_schema) if isinstance(dataset_target_schema, dict) else {}
-    )
-    target_binding = task_binding.get("target_binding")
-    if not isinstance(target_binding, dict):
-        raise TypeError(f"{owner} must define mapping field 'target_binding'.")
-    field_mapping = target_binding.get("fields")
-    if not isinstance(field_mapping, dict):
-        raise TypeError(f"{owner} must define mapping field 'target_binding.fields'.")
-    materialized_schema: dict[str, object] = {}
-    for concrete_field_value in field_mapping.values():
-        concrete_field = str(concrete_field_value or "").strip()
-        if not concrete_field:
-            raise ValueError(f"{owner} must not contain empty concrete target fields.")
-        shape = resolved_shapes.get(concrete_field, [])
-        if not isinstance(shape, list):
-            raise TypeError(
-                f"{owner} dataset_target_schema.{concrete_field} must resolve to a list shape."
-            )
-        materialized_schema[concrete_field] = list(shape)
-    return materialized_schema
-
-
-def _resolve_materialized_view_contract(
-    materialization: dict[str, object],
-) -> tuple[str, str, str, dict[str, object]]:
-    task_id, target_schema = resolve_materialized_task_identity(
-        materialization,
-        owner="WidarGait artifact materialization payload",
-    )
-    task_kind, target_kind = canonical_task_semantics(task_id)
-    return (
-        task_id,
-        task_kind,
-        target_kind,
-        dict(target_schema),
-    )
-
-
-def build(request: DatasetBuildRequest) -> DatasetBuildArtifact:
-    manifest_plan = build_widargait_manifest_plan(request)
-    task_binding = _resolve_task_binding_contract(request.task_binding)
-    supported_variants = tuple(str(item) for item in task_binding.get("supported_variants", []))
-    if supported_variants and manifest_plan.variant not in supported_variants:
-        raise ValueError(
-            f"WidarGait task binding '{task_binding['binding_id']}' does not support variant "
-            f"{manifest_plan.variant!r}. Supported variants: {', '.join(supported_variants)}."
-        )
     binding_payload = resolve_dataset_task_binding_payload(task_binding, owner="WidarGait")
-    materialized_target_schema = _materialized_target_schema(
+    task_id = str(binding_payload["task_id"])
+    task_kind, target_kind = canonical_task_semantics(task_id)
+    target_schema = materialize_dataset_target_schema(
         binding_payload,
         task_binding=task_binding,
-        owner=f"WidarGait task binding '{task_binding['binding_id']}'",
+        owner=f"WidarGait task '{task}'",
     )
-    return DatasetBuildArtifact(
-        dataset_id=DATASET_ID,
-        variant=manifest_plan.variant,
-        manifest=manifest_from_rows(
-            manifest_plan.manifest_rows,
-            dataset_id=DATASET_ID,
-            variant=manifest_plan.variant,
-        ),
-        dataset_root=request.dataset_root,
-        materialization={
-            "split_scheme": manifest_plan.split_scheme,
-            "task_binding": str(binding_payload["task_binding"]),
-            "task_id": str(binding_payload["task_id"]),
-            "target_schema": materialized_target_schema,
-        },
+    raw_leakage = binding_payload.get("leakage_keys")
+    leakage_keys = (
+        tuple(str(k) for k in raw_leakage)
+        if isinstance(raw_leakage, (list, tuple))
+        else None
     )
 
+    csi_params = card.modalities["wifi"].representations["raw_csi"].params
+    allow_unknown_frequency = bool(csi_params.get("allow_unknown_frequency", True))
 
-def materialize_views_from_artifact(
-    request: "DatasetLoadRequest",
-    artifact: DatasetBuildArtifact,
-) -> tuple[
-    str,
-    dict[str, int] | None,
-    str,
-    str,
-    dict[str, object] | None,
-    dict[str, "DatasetView"],
-]:
-    resolved_path = resolve_dataset_root(DATASET_ID, override=request.dataset_root)
-    variant = str(getattr(artifact, "variant", request.variant or ""))
-    source_dataset = load_widargait_dataset(str(resolved_path), variant=variant)
-    materialization = _artifact_materialization(artifact)
-    split_binding_id = materialization.get("split_scheme")
-    task_id, task_kind, target_kind, target_schema = _resolve_materialized_view_contract(
-        materialization
-    )
-    split_plan = _resolve_widargait_split_plan(
-        source_dataset,
-        split_scheme=(None if split_binding_id in {None, ""} else str(split_binding_id)),
-    )
-    label_mapping = source_dataset.get_label_mapping()
-    split_indices = {
-        "train": split_plan.train_indices,
-        "val": split_plan.val_indices,
-    }
-    views_by_split: dict[str, DatasetView] = {}
-    for split_name, indices in split_indices.items():
-        metadata_rows, manifest_rows = artifact_split_payload(artifact, split=split_name)
-        views_by_split[split_name] = build_manifest_backed_view(
-            dataset=source_dataset,
-            indices=indices,
+    if request.dataset_root is None and not os.environ.get("OCTOSENSE_DATASETS_ROOT"):
+        raw_rows = read_packaged_parquet(_METADATA_DIR / f"{representation}.parquet")
+        known_empty = _known_empty_source_paths()
+        rows: list[dict[str, Any]] = []
+        for raw_row in raw_rows:
+            row = dict(raw_row)
+            row["label_name"] = f"user{row['user_id']}"
+            row["source_status"] = "empty" if str(row["sample_id"]) in known_empty else "present"
+            rows.append(row)
+        label_mapping = {
+            str(row["label_name"]): metadata_int(row["label"])
+            for row in sorted(rows, key=lambda item: metadata_int(item["label"]))
+        }
+        dataset_metadata = builtin_dataset_metadata(
+            DATASET_ID,
+            modalities=("wifi",),
+            name="WidarGait",
+            sample_count=len(rows),
+            users=sorted({metadata_int(row["user_id"]) for row in rows}),
+            collection_dates=sorted({str(row["date"]) for row in rows}),
+            device_type="IWL5300",
+            extra={
+                "variant": variant,
+                "representation": representation,
+                "task": task,
+                "source_layout": "official_raw",
+                "sample_unit": "receiver_recording",
+                "label_source": "README_Gait.pdf page 1 filename user ID",
+            },
+        )
+        sample_describe_node = DescribeNode(
+            kind="dataset_sample_schema",
+            name="sample",
+            fields={
+                "dataset": DATASET_ID,
+                "modality": "wifi",
+                "variant": variant,
+                "representation": representation,
+                "sample_unit": "receiver_recording",
+                "axes": ["time", "subc", "tx", "rx"],
+                "shape": ["variable", 30, 1, 3],
+                "reader_id": "wifi/iwl5300",
+            },
+        )
+        return build_snapshot_view(
             dataset_id=DATASET_ID,
             variant=variant,
-            split=split_name,
+            rows=rows,
+            dataset_metadata=dataset_metadata,
             task_id=task_id,
-            task_kind=task_kind,
-            target_kind=target_kind,
+            acquire_root_fn=lambda: acquire_public_or_require_local_root(
+                DATASET_ID,
+                variant=variant,
+                modalities=("wifi",),
+                representation=representation,
+                source_root=request.source_root,
+            ),
+            materialize_dataset_fn=lambda root: WidarGaitDataset(
+                root,
+                variant=variant,
+                representation=representation,
+                task=task,
+                allow_unknown_frequency=allow_unknown_frequency,
+            ),
             label_mapping=label_mapping,
-            target_schema=dict(target_schema),
-            metadata_rows=metadata_rows,
-            manifest_rows=manifest_rows,
+            target_schema=target_schema,
+            sample_describe_node=sample_describe_node,
+            leakage_keys=leakage_keys,
         )
 
-    return (
-        variant,
-        label_mapping,
-        task_kind,
-        target_kind,
-        dict(target_schema),
-        views_by_split,
+    dataset_root = resolve_dataset_root(DATASET_ID, override=request.dataset_root)
+    dataset = OfficialRawDataset(
+        dataset_root,
+        variant=variant,
+        representation=representation,
+        task=task,
+        allow_unknown_frequency=allow_unknown_frequency,
     )
-
-
-def build_view(
-    request: "DatasetLoadRequest",
-    *,
-    split: str | None = None,
-) -> "DatasetView":
-    build_request = request.to_build_request()
-    if build_request.dataset_root is None:
-        build_request = replace(
-            build_request,
-            dataset_root=resolve_dataset_root(DATASET_ID, override=request.dataset_root),
-        )
-    artifact = build(build_request)
-    (
-        variant,
-        label_mapping,
-        task_kind,
-        target_kind,
-        target_schema,
-        views_by_split,
-    ) = materialize_views_from_artifact(request=request, artifact=artifact)
-    task_id, _, _, _ = _resolve_materialized_view_contract(_artifact_materialization(artifact))
-    return merge_materialized_split_views(
+    metadata_rows = dataset.metadata_rows()
+    manifest = manifest_from_rows(metadata_rows, dataset_id=DATASET_ID, variant=variant)
+    return DatasetView(
+        dataset,
+        list(range(len(dataset))),
         dataset_id=DATASET_ID,
         variant=variant,
-        split=split,
+        split="all",
         task_id=task_id,
-        task_kind=task_kind,
-        target_kind=target_kind,
-        label_mapping=label_mapping,
+        label_mapping=dataset.get_label_mapping(),
         target_schema=target_schema,
-        views_by_split=views_by_split,
+        dataset_metadata=dataset.dataset_metadata,
+        metadata_rows=metadata_rows,
+        _manifest=manifest,
     )
 
 
 __all__ = [
     "DATASET_ID",
-    "WIDARGAIT_BANDWIDTH",
-    "WIDARGAIT_CENTER_FREQ",
-    "WIDARGAIT_NOMINAL_SAMPLE_RATE",
+    "OfficialRawDataset",
     "WidarGaitDataset",
-    "build",
-    "build_view",
-    "materialize_views_from_artifact",
+    "build_population",
 ]

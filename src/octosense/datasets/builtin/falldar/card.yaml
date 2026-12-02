@@ -1,43 +1,40 @@
+schema_version: 1
 dataset_id: falldar
 display_name: FallDar
-modalities:
-  - wifi
-supported_variants:
-  - default
-access:
-  kind: manual_only
-  public_urls:
-    - https://doi.org/10.1109/TMC.2022.3188779
-  note: >-
-    The current high-confidence public entry point is the IEEE paper that
-    introduces FallDar. OctoSense does not currently record a separately
-    verifiable public dataset landing page or archive URL for direct download,
-    so data placement remains a user-managed manual step.
-license:
-  name: ""
-  spdx_id:
-  source_url:
-  redistribution_allowed: false
-  note: ""
-download:
-  allow_automated_download: false
-  requires_explicit_opt_in: true
-  supported_parts: []
-  note: >-
-    No separately verified public download endpoint is recorded for FallDar in
-    the current source set. Acquire the data manually from the authors' release
-    channel and place the expected raw_data and metas.csv layout under the
-    configured dataset root.
 paper:
   title: Rethinking Fall Detection With Wi-Fi
   url: https://doi.org/10.1109/TMC.2022.3188779
   authors:
-    - Zheng Yang
-    - Yi Zhang
-    - Qian Zhang
-  citation_text: >-
-    Yang, Z., Zhang, Y., and Zhang, Q. Rethinking Fall Detection With Wi-Fi.
-    IEEE Transactions on Mobile Computing, 2023. This paper introduces the
-    FallDar dataset and system used by the builtin dataset definition.
+  - Zheng Yang
+  - Yi Zhang
+  - Qian Zhang
+  citation_text: Yang, Z., Zhang, Y., and Zhang, Q. Rethinking Fall Detection With Wi-Fi. IEEE
+    Transactions on Mobile Computing, 2023.
+license:
+  name: CC BY-NC
+  spdx_id: null
+  source_url: https://www.sdp8.org/Dataset?id=dfe4621e-4774-4ef4-b064-e4a082c12335
+  redistribution_allowed: false
+access:
+  kind: manual_only
+  release_url: https://www.sdp8.org/Dataset?id=dfe4621e-4774-4ef4-b064-e4a082c12335
 storage:
   default_root_subdir: falldar
+modalities:
+  wifi:
+    representations:
+      raw_csi:
+        reader_id: wifi/iwl5300
+        params:
+          allow_unknown_frequency: true
+variants:
+  full:
+    description: Official FallDar raw Intel 5300 CSI release obtained manually from SDP.
+    sources:
+      wifi/raw_csi:
+      - falldar_part
+default:
+  variant: full
+  modality: wifi
+  representation: raw_csi
+  task: fall-detection

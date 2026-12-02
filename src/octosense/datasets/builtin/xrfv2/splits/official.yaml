@@ -1,0 +1,8 @@
+name: official
+default: true
+description: Official XRF V2 train/test split from train.csv and test.csv (6,519 train and 1,650 test segments across 682/171 continuous Wi-Fi recordings).
+strategy: manifest
+file: official.parquet
+splits:
+- train
+- test

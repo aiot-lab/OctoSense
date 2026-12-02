@@ -35,6 +35,7 @@ dependencies = [
   "scipy>=1.10",
   "h5py>=3.10",
   "pandas>=3.0",
+  "pyarrow>=20",
   "typing-extensions",
   "matplotlib>=3.10.8",
   "pytorch-complex>=0.2.1",
@@ -44,10 +45,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+metadata = [
+  "zarr>=3.4.1,<4",
+  "pyarrow>=20",
+]
 docs = [
   "sphinx>=7.2",
   "myst-parser>=2.0",
-  "furo>=2024.0",
+  "pydata-sphinx-theme>=0.16,<0.23",
   "sphinx-copybutton>=0.5",
 ]
 notebooks = [
@@ -64,13 +69,13 @@ notebooks = [
 # MyTransform = "my_package.transforms:MyTransform"
 
 [project.scripts]
-octosense-baseline = "octosense.cli.run:main"
+octosense = "octosense.cli.main:main"
 
 [project.urls]
-Homepage = "https://github.com/OctoSense-paper/OctoSense"
-Repository = "https://github.com/OctoSense-paper/OctoSense"
-Issues = "https://github.com/OctoSense-paper/OctoSense/issues"
-Changelog = "https://github.com/OctoSense-paper/OctoSense/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/aiot-lab/OctoSense"
+Repository = "https://github.com/aiot-lab/OctoSense"
+Issues = "https://github.com/aiot-lab/OctoSense/issues"
+Documentation = "https://octosense-doc.wyhou.me"
 
 [tool.ruff]
 line-length = 100
@@ -79,6 +84,9 @@ src = ["src"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["octosense", "tests"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -89,11 +97,38 @@ mypy_path = ["src"]
 [tool.uv]
 default-groups = ["dev"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["artifacts", "dist", "build", ".venv", "__pycache__", "ai_bench"]
+markers = [
+  "slow: slow tests that run heavier benchmarks or real-data checks",
+  "realdata: tests requiring real datasets or externally configured dataset fixtures",
+  "design_policy: candidate API policy requiring an explicit design decision; not a skip",
+  "lane_performance: performance sanity and profiling lane",
+  "lane_correctness: correctness-oriented suites for contracts, metadata, schemas, and artifacts",
+  "lane_demo: demo smoke lane covering public walkthrough and example entrypoints",
+  "lane_functionality: functionality smoke lane for canonical pipeline assembly and execution paths",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/octosense"]
 
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "src/octosense",
+  "README.md",
+  "LICENSE",
+  "pyproject.toml",
+]
+
 [dependency-groups]
 dev = [
-    "ruff>=0.6",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "nbformat>=5.10.4",
+    "ruff>=0.15.22",
     "mypy>=1.10",
+    "types-pyyaml>=6.0.12",
+    "scipy-stubs>=1.17.0,<1.17.1",
+    "h5py-stubs>=0.1.2",
 ]

@@ -1,0 +1,156 @@
+schema_version: 1
+dataset_id: widar3
+sources:
+  csi_20181109_user1:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181109%2Fuser1.zip&dl=1
+    filename: 20181109_user1.zip
+    size: 6026627307
+    date: '20181109'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181109.zip
+  csi_20181109_user2:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181109%2Fuser2.zip&dl=1
+    filename: 20181109_user2.zip
+    size: 5257269429
+    date: '20181109'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181109.zip
+  csi_20181109_user3:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181109%2Fuser3.zip&dl=1
+    filename: 20181109_user3.zip
+    size: 3328866773
+    date: '20181109'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181109.zip
+  csi_20181112:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181112.zip&dl=1
+    filename: 20181112.zip
+    size: 9199397550
+    date: '20181112'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181112.zip
+  csi_20181115:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181115.zip&dl=1
+    filename: 20181115.zip
+    size: 3057944867
+    date: '20181115'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181115.zip
+  csi_20181116:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181116.zip&dl=1
+    filename: 20181116.zip
+    size: 2540785727
+    date: '20181116'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181116.zip
+  csi_20181117:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181117.zip&dl=1
+    filename: 20181117.zip
+    size: 1419907419
+    date: '20181117'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181117.zip
+  csi_20181118:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181118.zip&dl=1
+    filename: 20181118.zip
+    size: 2926268957
+    date: '20181118'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181118.zip
+  csi_20181121_user1:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181121%2Fuser1.zip&dl=1
+    filename: 20181121_user1.zip
+    size: 2680714025
+    date: '20181121'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181121.zip
+  csi_20181121_user2:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181121%2Fuser2.zip&dl=1
+    filename: 20181121_user2.zip
+    size: 5820206750
+    date: '20181121'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181121.zip
+  csi_20181121_user3:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181121%2Fuser3.zip&dl=1
+    filename: 20181121_user3.zip
+    size: 5759474261
+    date: '20181121'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181121.zip
+  csi_20181127:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181127.zip&dl=1
+    filename: 20181127.zip
+    size: 2897906456
+    date: '20181127'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181127.zip
+  csi_20181128:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181128.zip&dl=1
+    filename: 20181128.zip
+    size: 1034141024
+    date: '20181128'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181128.zip
+  csi_20181130_user5_10_11:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181130_user5_10_11.zip&dl=1
+    filename: 20181130_user5_10_11.zip
+    size: 6535219533
+    date: '20181130'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181130.zip
+  csi_20181130_user12_13_14:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181130_user12_13_14.zip&dl=1
+    filename: 20181130_user12_13_14.zip
+    size: 6565582712
+    date: '20181130'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181130.zip
+  csi_20181130_user15_16_17:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181130_user15_16_17.zip&dl=1
+    filename: 20181130_user15_16_17.zip
+    size: 7039554854
+    date: '20181130'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181130.zip
+  csi_20181204:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181204.zip&dl=1
+    filename: 20181204.zip
+    size: 2088049377
+    date: '20181204'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181204.zip
+  csi_20181205:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181205.zip&dl=1
+    filename: 20181205.zip
+    size: 2851095928
+    date: '20181205'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181205.zip
+  csi_20181208:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181208.zip&dl=1
+    filename: 20181208.zip
+    size: 1588995732
+    date: '20181208'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181208.zip
+  csi_20181209:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181209.zip&dl=1
+    filename: 20181209.zip
+    size: 1616570601
+    date: '20181209'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181209.zip
+  csi_20181211:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FCSI%2F20181211.zip&dl=1
+    filename: 20181211.zip
+    size: 5512054413
+    date: '20181211'
+    ftp_fallback: ftp://166.111.80.127:40121/CSI/CSI_20181211.zip
+  bvp:
+    kind: http_archive
+    url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1
+    filename: BVP.zip
+    size: 402902758
+    sha256: a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3

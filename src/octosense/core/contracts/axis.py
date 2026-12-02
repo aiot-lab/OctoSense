@@ -47,6 +47,7 @@ class AxisContract:
         required_extra_fields: Required scalar fields inside metadata.extra
 
     Example:
+        >>> from octosense.core.contracts import AxisContract, MetadataRequirement
         >>> # FFT transform contract
         >>> fft_contract = AxisContract(
         ...     required_axes=['time'],
@@ -68,9 +69,12 @@ class AxisContract:
     required_metadata: list[MetadataRequirement] = field(default_factory=list)
     required_coord_units: dict[str, str] = field(default_factory=dict)
     required_extra_fields: list[str] = field(default_factory=list)
+    required_sampling: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Validate contract consistency."""
+        if any(domain not in {"time", "fourier"} for domain in self.required_sampling.values()):
+            raise ValueError("Sampling contracts require time or fourier domains")
         duplicate_buckets = {
             "required_axes": self.required_axes,
             "forbidden_axes": self.forbidden_axes,
@@ -85,7 +89,8 @@ class AxisContract:
         overlap = set(self.required_axes) & set(self.forbidden_axes)
         if overlap:
             raise ValueError(
-                f"Inconsistent contract: required_axes and forbidden_axes overlap: {sorted(overlap)}"
+                "Inconsistent contract: required_axes and "
+                f"forbidden_axes overlap: {sorted(overlap)}"
             )
 
         # Validate output_axes/remove_axes consistency.
@@ -136,6 +141,8 @@ class AxisContract:
             payload["coord_units"] = dict(self.required_coord_units)
         if self.required_extra_fields:
             payload["extra_fields"] = list(self.required_extra_fields)
+        if self.required_sampling:
+            payload["sampling"] = dict(self.required_sampling)
         return payload
 
     def to_updates_dict(
@@ -157,8 +164,7 @@ class AxisContract:
             payload["output_axes"] = list(self.output_axes)
             if len(replacement_source) == len(self.output_axes):
                 payload["axis_replacements"] = {
-                    src: dst
-                    for src, dst in zip(replacement_source, self.output_axes, strict=True)
+                    src: dst for src, dst in zip(replacement_source, self.output_axes, strict=True)
                 }
         if self.add_axes:
             payload["add_axes"] = list(self.add_axes)

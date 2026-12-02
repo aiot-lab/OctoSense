@@ -1,0 +1,87 @@
+axes:
+  time:
+    target: octo.common.axis.time
+    status: exact
+  tap:
+    target: octo.common.axis.tap
+    status: exact
+  ant:
+    target: octo.common.axis.ant
+    status: exact
+fields:
+  data:
+    target: octo.uwb.tensor.cir
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Aggregated complex CIR tensor reconstructed from the CSV tap stream.
+  cir_layout:
+    target: octo.uwb.representation.cir_layout
+    status: computed
+    source_namespace: reader.qorvo_cir
+    description: Canonical UWB CIR tensor layout emitted by the runtime bridge.
+  timestamp:
+    target: octo.common.field.timestamp_start
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Raw CSV timestamp that identifies one CIR snapshot in seconds.
+  tap_index:
+    target: octo.uwb.field.tap_index
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Raw CSV tap index for one CIR delay bin.
+  real:
+    target: octo.uwb.field.real_part
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Raw CSV real component of one CIR tap sample.
+  imag:
+    target: octo.uwb.field.imag_part
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Raw CSV imaginary component of one CIR tap sample.
+  antenna_id:
+    target: octo.uwb.field.antenna_id
+    status: exact
+    source_namespace: vendor.qorvo
+    description: Raw CSV antenna identifier associated with one CIR tap sample.
+  center_freq:
+    target: octo.common.field.center_frequency
+    status: computed
+    source_namespace: reader.qorvo_cir
+    description: Acquisition center frequency in Hz supplied with the reader configuration.
+  bandwidth:
+    target: octo.common.field.bandwidth
+    status: computed
+    source_namespace: reader.qorvo_cir
+    description: Acquisition bandwidth in Hz supplied with the reader configuration.
+  pulse_rate:
+    target: octo.uwb.field.pulse_rate
+    status: computed
+    source_namespace: reader.qorvo_cir
+    description: Acquisition pulse repetition frequency in Hz supplied with the reader configuration.
+extensions:
+  fields:
+    octo.uwb.field.tap_index:
+      code: TAP_INDEX
+      preferred_name: tap_index
+      category: delay_bin
+      status: stable
+      description: Raw CIR tap index before conversion into a physical delay coordinate.
+    octo.uwb.field.real_part:
+      code: REAL_PART
+      preferred_name: real_part
+      category: complex_component
+      status: stable
+      description: Real component of one complex CIR tap sample.
+    octo.uwb.field.imag_part:
+      code: IMAG_PART
+      preferred_name: imag_part
+      category: complex_component
+      status: stable
+      description: Imaginary component of one complex CIR tap sample.
+    octo.uwb.field.antenna_id:
+      code: ANTENNA_ID
+      preferred_name: antenna_id
+      category: sensor_index
+      status: stable
+      description: Raw antenna identifier associated with one CIR tap sample.

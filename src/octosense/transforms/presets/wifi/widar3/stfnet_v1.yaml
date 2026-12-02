@@ -115,8 +115,11 @@ variants:
           metadata_axes_to_keep:
             - subc
       - enabled_if: $apply_sample_zscore
-        operator_id: SampleZScoreNormalize
-        params: {}
+        operator_id: Normalize
+        params:
+          method: zscore
+          exclude_axes:
+            - component
       - operator_id: WiFiDenseDFSComplexProjector
         params:
           apply_ppe: $apply_ppe
@@ -129,11 +132,12 @@ variants:
       - operator_id: AutoAlign
         params:
           model_or_contract: $output_contract
-          channel_axes:
-            - subc
-            - link
-          height_axis: time_bin
-          width_axis: freq_bin
+          axis_map:
+            channel:
+              - subc
+              - link
+            height: time_bin
+            width: freq_bin
           value: identity
   dense_image_real:
     steps:
@@ -159,17 +163,21 @@ variants:
           metadata_axes_to_keep:
             - subc
       - enabled_if: $apply_sample_zscore
-        operator_id: SampleZScoreNormalize
-        params: {}
+        operator_id: Normalize
+        params:
+          method: zscore
+          exclude_axes:
+            - component
       - operator_id: AutoAlign
         params:
           model_or_contract: $output_contract
-          channel_axes:
-            - subc
-            - link
-            - component
-          height_axis: time_bin
-          width_axis: freq_bin
+          axis_map:
+            channel:
+              - subc
+              - link
+              - component
+            height: time_bin
+            width: freq_bin
           value: identity
   dense_temporal_image_real:
     steps:
@@ -195,8 +203,11 @@ variants:
           metadata_axes_to_keep:
             - subc
       - enabled_if: $apply_sample_zscore
-        operator_id: SampleZScoreNormalize
-        params: {}
+        operator_id: Normalize
+        params:
+          method: zscore
+          exclude_axes:
+            - component
       - operator_id: AutoAlign
         params:
           model_or_contract: $output_contract
@@ -223,19 +234,21 @@ variants:
           highpass_order: $temporal_bandpass_filter.highpass_order
       - operator_id: AmplitudePhase
       - enabled_if: $apply_sample_zscore
-        operator_id: SampleZScoreNormalize
+        operator_id: Normalize
         params:
+          method: zscore
           exclude_axes:
             - feature
       - operator_id: AutoAlign
         params:
           model_or_contract: $output_contract
-          time_axis: time
-          flatten_axes:
-            - subc
-            - tx
-            - rx
-            - feature
+          axis_map:
+            time: time
+            feature:
+              - subc
+              - tx
+              - rx
+              - feature
           value: identity
 backends:
   cuda:

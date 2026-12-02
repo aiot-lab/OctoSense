@@ -1,0 +1,53 @@
+name: trial_split
+default: true
+description: Within-scene 70/30 trial split across all four XRF55 scenes (repeat_id 1-14 train, 15-20 test).
+strategy: rules
+assign:
+- split: train
+  where:
+    source_partition:
+    - Scene1
+    - Scene1-part2
+    - Scene1_part2
+    - Scene_1
+    - Scene2
+    - Scene_2
+    - Scene3
+    - Scene_3
+    - Scene4
+    - Scene_4
+    repeat_id:
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+    - 6
+    - 7
+    - 8
+    - 9
+    - 10
+    - 11
+    - 12
+    - 13
+    - 14
+- split: test
+  where:
+    source_partition:
+    - Scene1
+    - Scene1-part2
+    - Scene1_part2
+    - Scene_1
+    - Scene2
+    - Scene_2
+    - Scene3
+    - Scene_3
+    - Scene4
+    - Scene_4
+    repeat_id:
+    - 15
+    - 16
+    - 17
+    - 18
+    - 19
+    - 20

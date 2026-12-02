@@ -1,0 +1,8 @@
+task_name: Localization
+task_id: classification/location
+label_file: localization-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- user

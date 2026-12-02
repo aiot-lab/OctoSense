@@ -1,0 +1,8 @@
+task_name: ProximityRecognition
+task_id: classification/activity
+label_file: proximity-recognition-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- user

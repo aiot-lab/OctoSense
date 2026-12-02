@@ -1,0 +1,41 @@
+axes:
+  time:
+    target: octo.common.axis.time
+    status: exact
+  sample:
+    target: octo.common.axis.sample
+    status: exact
+  mic:
+    target: octo.common.axis.mic
+    status: exact
+fields:
+  data:
+    target: octo.acoustic.tensor.waveform
+    status: exact
+    source_namespace: vendor.wav
+    description: Decoded waveform samples emitted from the WAV container.
+  waveform_layout:
+    target: octo.acoustic.representation.waveform_layout
+    status: computed
+    source_namespace: reader.wav
+    description: Canonical waveform layout emitted by the WAV runtime bridge.
+  framerate:
+    target: octo.common.field.sample_rate
+    status: exact
+    source_namespace: vendor.wav
+    description: Raw WAV header frame rate in samples per second.
+  n_channels:
+    target: octo.acoustic.field.n_channels
+    status: exact
+    source_namespace: vendor.wav
+    description: Raw WAV header channel count.
+  sampwidth:
+    target: octo.acoustic.field.sample_width
+    status: exact
+    source_namespace: vendor.wav
+    description: Raw WAV header sample width in bytes.
+  n_frames:
+    target: octo.acoustic.field.n_frames
+    status: exact
+    source_namespace: vendor.wav
+    description: Raw WAV header frame count before any chunking or truncation.

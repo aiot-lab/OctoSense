@@ -1,0 +1,38 @@
+axes:
+  time:
+    target: octo.common.axis.time
+    status: exact
+  channel:
+    target: octo.ble.axis.channel
+    status: exact
+fields:
+  data:
+    target: octo.ble.tensor.rssi_matrix
+    status: exact
+    source_namespace: vendor.ble_scanner
+    description: Aggregated BLE RSSI matrix materialized from the CSV observation stream.
+  rssi_matrix_layout:
+    target: octo.ble.representation.rssi_matrix_layout
+    status: computed
+    source_namespace: reader.ble_rssi_csv
+    description: Canonical BLE RSSI matrix layout emitted by the runtime bridge.
+  timestamp:
+    target: octo.common.field.timestamp_start
+    status: exact
+    source_namespace: vendor.ble_scanner
+    description: Raw CSV timestamp for one BLE RSSI observation in seconds.
+  rssi:
+    target: octo.ble.field.rssi
+    status: exact
+    source_namespace: vendor.ble_scanner
+    description: Raw RSSI value reported for one BLE observation.
+  mac_address:
+    target: octo.ble.field.mac_address
+    status: exact
+    source_namespace: vendor.ble_scanner
+    description: Raw BLE device MAC address from the CSV row.
+  channel:
+    target: octo.ble.field.channel
+    status: exact
+    source_namespace: vendor.ble_scanner
+    description: Raw BLE logical channel index from the CSV row.

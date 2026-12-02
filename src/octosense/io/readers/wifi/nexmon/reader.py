@@ -6,6 +6,10 @@ Parses CSI data from Nexmon-modified Broadcom devices (.pcap files).
 import logging
 import struct
 from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import torch
 
 from octosense.io.codecs.pcap import Pcap, PcapFrame
 from octosense.io.profiles.wifi import (
@@ -13,15 +17,10 @@ from octosense.io.profiles.wifi import (
     channel_to_center_freq,
     resolve_wifi_subcarrier_spacing_hz,
 )
-from octosense.io.readers.wifi.base import (
-    BaseWiFiReader,
-    ReaderError,
-    _compact_metadata_kwargs,
-)
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import RadioTensor, SignalMetadata, build_wifi_csi_axis_schema
-import numpy as np
-import torch
+from octosense.io.readers._base import ReaderError
+from octosense.io.readers._sidecars import load_reader_definition_bundle
+from octosense.io.readers.wifi.base import BaseWiFiReader, _compact_metadata_kwargs
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +29,7 @@ _CONFIG = _READER_DEFINITION_BUNDLE.config
 FILE_EXTENSIONS = tuple(_CONFIG["file_extensions"])
 _PCAP_CONFIG = _CONFIG["pcap"]
 _PCAP_CHIPS = {str(key): str(value) for key, value in _PCAP_CONFIG["chips"].items()}
-_PCAP_BW_SIZES = {
-    int(key): int(value) for key, value in _PCAP_CONFIG["bw_sizes"].items()
-}
+_PCAP_BW_SIZES = {int(key): int(value) for key, value in _PCAP_CONFIG["bw_sizes"].items()}
 _PCAP_HOFFSET_WORDS = int(_PCAP_CONFIG["hoffset_words"])
 _PCAP_BW_SUBCARRIERS = {
     int(key): int(value) for key, value in _PCAP_CONFIG["bw_subcarriers"].items()
@@ -44,7 +41,7 @@ _PCAP_FLOAT_UNPACK = {
     str(chip): {str(key): int(value) for key, value in payload.items()}
     for chip, payload in _PCAP_CONFIG["float_unpack"].items()
 }
-_CANONICAL_DIMENSION_NAMES = tuple(build_wifi_csi_axis_schema().axes)
+_CANONICAL_DIMENSION_NAMES = tuple(build_axis_schema_for_modality("wifi").axes)
 _CANONICAL_DATA_FORMAT = "complex64[time,subc,tx,rx]"
 
 
@@ -54,13 +51,22 @@ def _hex_to_mac_string(hex_str: str) -> str:
 
 def _channel_spec_to_channel(channel_spec: str) -> int | None:
     """Decode Broadcom chanspec hex into the canonical channel number."""
-    if len(channel_spec) != 4:
+    if not channel_spec:
         return None
+    if len(channel_spec) != 4:
+        raise ReaderError(
+            f"Malformed Nexmon channel_spec: {channel_spec!r}",
+            context={"channel_spec": channel_spec},
+        )
     try:
         chanspec = int.from_bytes(bytes.fromhex(channel_spec), byteorder="little")
-    except ValueError:
-        return None
-    return chanspec & 0xFF
+    except ValueError as exc:
+        raise ReaderError(
+            f"Invalid Nexmon channel_spec hex: {channel_spec!r}",
+            context={"channel_spec": channel_spec},
+        ) from exc
+    channel = chanspec & 0xFF
+    return None if channel == 0 else channel
 
 
 def _parse_nexmon_payload_header(frame: PcapFrame) -> dict[str, object] | None:
@@ -188,6 +194,7 @@ class NexmonReader(BaseWiFiReader):
     BW_SUBS = _PCAP_BW_SUBCARRIERS
 
     def __init__(self) -> None:
+        """Load the Nexmon reader identity and device definition bundle."""
         super().__init__()
 
     def validate_format(self, file_path: str | Path) -> tuple[bool, str]:
@@ -206,71 +213,118 @@ class NexmonReader(BaseWiFiReader):
             )
         return True, ""
 
-    def read_file(self, file_path: str | Path) -> list[RadioTensor]:
+    def read_packets(self, file_path: str | Path) -> list[RadioTensor]:
+        """Decode Nexmon CSI frames from a PCAP recording.
+
+        Args:
+            file_path (str or Path): Source capture with supported Nexmon CSI packets.
+
+        Returns:
+            list[RadioTensor]: Decoded CSI frames in capture order, annotated with
+                stream sampling metadata. Non-CSI packets are skipped.
+
+        Raises:
+            ReaderError: If validation or decoding fails, no supported frames are
+                present, or bandwidth changes after the first accepted CSI frame.
+
+        Note:
+            The PCAP capture is loaded into memory and closed after decoding.
+        """
         file_path = Path(file_path)
         is_valid, msg = self.validate_format(file_path)
         if not is_valid:
             raise ReaderError(msg)
 
         pcap = Pcap(str(file_path))
-        pcap.read()
-
         signals: list[RadioTensor] = []
-        resolved_bandwidth: int | None = None
-        skipped_frames = 0
-        for frame_index, frame in enumerate(pcap.frames):
+        try:
             try:
-                payload_header = _parse_nexmon_payload_header(frame)
-                if payload_header is None:
-                    skipped_frames += 1
-                    continue
-                frame_bandwidth = _resolve_frame_bandwidth(frame)
-                if frame_bandwidth is None:
-                    skipped_frames += 1
-                    continue
-                if resolved_bandwidth is None:
-                    resolved_bandwidth = frame_bandwidth
-                if frame_bandwidth != resolved_bandwidth:
-                    skipped_frames += 1
-                    continue
-                signal = self._read_bfee(frame, payload_header, resolved_bandwidth)
-            except Exception as exc:
-                raise ReaderError(
-                    "Malformed Nexmon PCAP frame",
-                    offset=frame_index,
-                    context={"frame_index": frame_index, "detail": str(exc)},
-                ) from exc
-            if signal is not None:
-                signals.append(signal)
-
-        pcap.close()
-
-        if not signals:
-            # If we had frames that all failed parsing or all were skipped, report malformed
-            if pcap.frames or skipped_frames > 0:
+                pcap.read()
+            except (BufferError, struct.error) as exc:
                 raise ReaderError(
                     "Malformed Nexmon PCAP frame",
                     offset=0,
-                    context={"frame_index": 0, "detail": "All frames failed parsing or were malformed"},
-                )
+                    context={
+                        "frame_index": 0,
+                        "file_path": str(file_path),
+                        "detail": str(exc),
+                    },
+                ) from exc
+
+            skipped_packet_count = 0
+            resolved_bandwidth: int | None = None
+            for frame_index, frame in enumerate(pcap.frames):
+                try:
+                    payload_header = _parse_nexmon_payload_header(frame)
+                    if payload_header is None:
+                        skipped_packet_count += 1
+                        continue
+                    frame_bandwidth = _resolve_frame_bandwidth(frame)
+                    if frame_bandwidth is None:
+                        skipped_packet_count += 1
+                        continue
+                    if resolved_bandwidth is None:
+                        resolved_bandwidth = frame_bandwidth
+                    if frame_bandwidth != resolved_bandwidth:
+                        raise ReaderError(
+                            "Inconsistent Nexmon frame bandwidth",
+                            context={
+                                "expected_bandwidth_mhz": resolved_bandwidth,
+                                "actual_bandwidth_mhz": frame_bandwidth,
+                            },
+                        )
+                    signal = self._read_bfee(frame, payload_header, resolved_bandwidth)
+                except ReaderError as exc:
+                    context = {"frame_index": frame_index}
+                    context.update(exc.context)
+                    raise ReaderError(
+                        exc.message,
+                        offset=exc.offset if exc.offset is not None else frame_index,
+                        context=context,
+                    ) from exc
+                except Exception as exc:
+                    raise ReaderError(
+                        "Malformed Nexmon PCAP frame",
+                        offset=frame_index,
+                        context={"frame_index": frame_index, "detail": str(exc)},
+                    ) from exc
+                signals.append(signal)
+        finally:
+            pcap.close()
+
+        if not signals:
             raise ReaderError(f"No valid CSI frames found in {file_path}.")
+        if skipped_packet_count > 0:
+            for signal in signals:
+                signal.metadata.extra["skipped_packet_count"] = skipped_packet_count
         self._assign_stream_sample_rate(signals)
         return signals
+
+    def _populate_merged_metadata(
+        self,
+        merged_metadata: SignalMetadata,
+        packet_metadata: SignalMetadata,
+    ) -> None:
+        super()._populate_merged_metadata(merged_metadata, packet_metadata)
+        if "skipped_packet_count" in packet_metadata.extra:
+            merged_metadata.extra["skipped_packet_count"] = int(
+                packet_metadata.extra["skipped_packet_count"]
+            )
 
     def _read_bfee(
         self,
         pcap_frame: PcapFrame,
         payload_header: dict[str, object],
         bandwidth: int,
-    ) -> RadioTensor | None:
+    ) -> RadioTensor:
         if pcap_frame is None or pcap_frame.header is None or pcap_frame.payload is None:
-            return None
+            raise ReaderError("Nexmon frame is missing header or payload bytes")
 
         usecs = pcap_frame.header["ts_usec"][0] / 1e6
         timestamp = float(pcap_frame.header["ts_sec"][0]) + usecs
 
         data = pcap_frame.payload
-        chip_type = payload_header.get("chip", "UNKNOWN")
+        chip_type = str(payload_header.get("chip", "UNKNOWN"))
 
         if chip_type in ["4339", "43455c0"]:
             data = data.astype(np.int16)
@@ -291,12 +345,15 @@ class NexmonReader(BaseWiFiReader):
                 data,
             )
         else:
-            return None
+            raise ReaderError(
+                "Unsupported Nexmon chip type",
+                context={"chip_type": chip_type},
+            )
 
         if len(data) % 2 != 0:
             data = data[:-1]
         if len(data) < 2:
-            return None
+            raise ReaderError("Malformed Nexmon CSI payload: payload too short")
 
         csi_data = data.reshape(-1, 2)
         csi = csi_data.astype(np.float32).view(np.complex64).flatten()
@@ -304,33 +361,44 @@ class NexmonReader(BaseWiFiReader):
         subc_expected = self.BW_SUBS.get(bandwidth, csi.size)
         subc = subc_expected if csi.size >= subc_expected else csi.size
         if subc <= 0:
-            return None
+            raise ReaderError(
+                "Malformed Nexmon CSI payload: resolved zero subcarriers",
+                context={"bandwidth_mhz": bandwidth},
+            )
         csi = csi[:subc]
 
         csi_matrix = csi.reshape(subc, 1, 1)
         data_tensor = torch.from_numpy(csi_matrix).unsqueeze(0)
 
         channel = _channel_spec_to_channel(str(payload_header.get("channel_spec", "")))
-        center_freq = None
+        center_freq: float | None = None
         if channel is not None:
             try:
                 center_freq = channel_to_center_freq(channel)
-            except ValueError:
-                center_freq = None
+            except ValueError as exc:
+                raise ReaderError(
+                    f"Unknown WiFi channel number: {channel}",
+                    context={
+                        "channel": channel,
+                        "channel_spec": payload_header.get("channel_spec"),
+                        "bandwidth_mhz": bandwidth,
+                    },
+                ) from exc
 
-        metadata = SignalMetadata(
-            **_compact_metadata_kwargs(
+        metadata_kwargs = cast(
+            dict[str, Any],
+            _compact_metadata_kwargs(
                 modality="wifi",
                 center_freq=center_freq,
                 bandwidth=float(bandwidth) * 1e6,
                 subcarrier_spacing=resolve_wifi_subcarrier_spacing_hz(),
                 timestamp_start=timestamp,
-                subcarrier_indices=build_centered_wifi_subcarrier_indices(subc).tolist(),
                 reader_id=self.reader_id,
                 capture_device=self.device_name,
                 data_version=f"seq_{payload_header.get('sequence_no', 0)}",
-            )
+            ),
         )
+        metadata = SignalMetadata(**metadata_kwargs)
 
         metadata.set_coord("time", np.array([0.0]), unit="s")
         metadata.set_coord("subc", build_centered_wifi_subcarrier_indices(subc), unit="index")
@@ -351,8 +419,10 @@ class NexmonReader(BaseWiFiReader):
 
         self._finalize_runtime_contract(metadata, raw_payload=binding_input)
 
-        return RadioTensor.from_reader(
+        tensor = RadioTensor(
             data_tensor,
-            build_wifi_csi_axis_schema(),
+            build_axis_schema_for_modality("wifi"),
             metadata=metadata,
         )
+        tensor.validate()
+        return tensor

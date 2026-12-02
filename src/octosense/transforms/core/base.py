@@ -1,12 +1,16 @@
 """Base transform class for RadioTensor processing."""
 
+import inspect
 from abc import ABC, abstractmethod
 from dataclasses import replace
+from typing import overload
 
 import torch.nn as nn
 
 from octosense.core.contracts import AxisContract
 from octosense.core.errors import DimensionError
+from octosense.io.semantics.sampling import resolve_sampling
+from octosense.io.semantics.schema import AxisSchema
 from octosense.io.tensor import RadioTensor, is_safety_mode
 from octosense.transforms.core.validators import (
     compute_axis_contract_output_schema,
@@ -15,47 +19,36 @@ from octosense.transforms.core.validators import (
 
 
 class BaseTransform(nn.Module, ABC):
-    """Base class for all RadioTensor transforms.
+    """Define the contract-aware base class for RadioTensor operators.
 
-    All transforms are nn.Module subclasses and must define:
-    - input_contract: Required input axes and metadata
-    - output_contract: Expected output axes
-    - forward(): Transform logic
-
-    Transforms are:
-    - GPU-native (run on GPU only)
-    - Differentiable (support autograd)
-    - Metadata-aware (preserve/update metadata correctly)
+    Subclasses provide input/output contracts and ``forward``. Call module instances
+    so execution hooks and contract handling run. Device support, differentiability,
+    and coordinate propagation depend on the concrete operator.
     """
 
     @property
     @abstractmethod
     def input_contract(self) -> AxisContract:
-        """Define required input axes and metadata.
+        """Define required input axes, dtype, and metadata.
 
         Returns:
-            AxisContract specifying required_axes and required_metadata
+            AxisContract: Requirements checked before execution.
 
         Example:
-            >>> return AxisContract(
-            ...     required_axes=["time"],
-            ...     dtype_constraint="complex",
-            ... )
+            >>> contract = AxisContract(required_axes=["time"], dtype_constraint="complex")
         """
         pass
 
     @property
     @abstractmethod
     def output_contract(self) -> AxisContract:
-        """Define output axes after transformation.
+        """Define the output-axis contract for schema inference and validation.
 
         Returns:
-            AxisContract specifying output axes
+            AxisContract: Declared output axes and structural changes.
 
         Example:
-            >>> return AxisContract(
-            ...     output_axes=["freq"],  # Replaces input axis
-            ... )
+            >>> contract = AxisContract(output_axes=["freq"])
         """
         pass
 
@@ -93,11 +86,11 @@ class BaseTransform(nn.Module, ABC):
                 x.as_tensor(),
                 x.metadata,
             )
-            return
-
-        # Performance mode fast path: keep lightweight axis checks per op.
-        # Full boundary validation is expected at reader/model or pipeline boundaries.
-        validate_axis_contract_input(contract, x.axis_schema, None, None)
+        else:
+            # Keep axis and physical sampling checks in performance mode.
+            validate_axis_contract_input(contract, x.axis_schema, None, None)
+        for axis, domain in contract.required_sampling.items():
+            resolve_sampling(x, axis, domain=domain)
 
     def _validate_output(self, input_rt: RadioTensor, out: RadioTensor) -> None:
         """Validate transform output against output contract and axis updates."""
@@ -126,15 +119,15 @@ class BaseTransform(nn.Module, ABC):
                 out.metadata,
             )
 
-    def expected_output_schema(self, input_rt: RadioTensor):
+    def expected_output_schema(self, input_rt: RadioTensor) -> AxisSchema:
         """Infer the output schema from the input schema and output contract."""
         contract = self.output_contract
         effective_contract = contract
         if contract.output_axes and not contract.required_axes:
             inferred_replacements = [
-                axis_name
+                input_rt.axis_schema.resolve_axis_name(axis_name)
                 for axis_name in self.input_contract.required_axes
-                if axis_name in input_rt.axis_schema.axes
+                if input_rt.axis_schema.has_axis(axis_name)
             ]
             if len(inferred_replacements) == len(contract.output_axes):
                 effective_contract = replace(
@@ -176,9 +169,40 @@ class BaseTransform(nn.Module, ABC):
             output_keys=output_keys,
         )
 
-    def __call__(self, *args, **kwargs):
-        """Run the transform and enforce output contracts."""
-        input_rt = args[0] if args and isinstance(args[0], RadioTensor) else None
+    def _bind_input_radio_tensor(self, *args: object, **kwargs: object) -> RadioTensor | None:
+        """Resolve the primary RadioTensor input independent of positional/keyword call syntax."""
+        try:
+            bound = inspect.signature(self.forward).bind(*args, **kwargs)
+        except TypeError:
+            bound = None
+        if bound is not None:
+            bound.apply_defaults()
+            for value in bound.args:
+                if isinstance(value, RadioTensor):
+                    return value
+            for value in bound.kwargs.values():
+                if isinstance(value, RadioTensor):
+                    return value
+            return None
+        for value in args:
+            if isinstance(value, RadioTensor):
+                return value
+        for value in kwargs.values():
+            if isinstance(value, RadioTensor):
+                return value
+        return None
+
+    @overload
+    def __call__(self, x: RadioTensor) -> RadioTensor: ...
+
+    @overload
+    def __call__(self, *args: object, **kwargs: object) -> object: ...
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        """Run the transform and enforce input and output contracts."""
+        input_rt = self._bind_input_radio_tensor(*args, **kwargs)
+        if input_rt is not None:
+            self._validate_input(input_rt)
         out = super().__call__(*args, **kwargs)
         if not isinstance(out, RadioTensor) or input_rt is None:
             return out

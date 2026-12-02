@@ -1,0 +1,9 @@
+task_id: classification/activity
+label_file: fall-detection-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- date
+- user_name
+- clip_index

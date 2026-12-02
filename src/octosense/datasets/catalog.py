@@ -3,14 +3,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import yaml
 
+from octosense.datasets.card import (
+    DatasetAccessInfo,
+    DatasetCard,
+    DatasetDownloadPolicy,
+    DatasetLicenseInfo,
+    DatasetPaperInfo,
+    DatasetStoragePolicy,
+    DefaultSelection,
+    ModalitySpec,
+    RepresentationSpec,
+    SourceFile,
+    VariantSpec,
+    parse_card,
+)
+from octosense.datasets.support_manifest import (
+    DEFAULT_CAPABILITY_ADAPTER_OWNER,
+    DatasetCapabilityManifest,
+)
 
-DatasetBindingKind = Literal["config", "task_binding", "split_scheme"]
+DatasetBindingKind = Literal["task", "split_scheme"]
 
 
 def _load_yaml_mapping(path: Path) -> dict[str, Any]:
@@ -30,27 +48,13 @@ def _binding_map(directory: Path) -> dict[str, Path]:
     if not directory.is_dir():
         return {}
     return {
-        path.stem: path.resolve()
-        for path in sorted(directory.glob("*.yaml"))
-        if path.is_file()
+        path.stem: path.resolve() for path in sorted(directory.glob("*.yaml")) if path.is_file()
     }
-
-
-def _binding_label(binding_kind: DatasetBindingKind) -> str:
-    if binding_kind == "config":
-        return "config"
-    if binding_kind == "task_binding":
-        return "task_binding"
-    if binding_kind == "split_scheme":
-        return "split_scheme"
-    raise ValueError(f"Unsupported dataset binding kind '{binding_kind}'.")
 
 
 def _read_declared_dataset_id(card_path: Path | None, *, fallback: str) -> str:
     if card_path is None:
-        raise ValueError(
-            f"Builtin dataset directory '{fallback}' is missing required card.yaml."
-        )
+        raise ValueError(f"Builtin dataset directory '{fallback}' is missing required card.yaml.")
     payload = _load_yaml_mapping(card_path)
     declared = payload.get("dataset_id")
     if declared in {None, ""}:
@@ -69,9 +73,8 @@ def _read_declared_dataset_id(card_path: Path | None, *, fallback: str) -> str:
 
 @dataclass(frozen=True)
 class _BuiltinBindingSet:
-    """Structured paths for builtin dataset binding sidecars."""
+    """Structured paths for builtin dataset task and split sidecars."""
 
-    configs: dict[str, Path] = field(default_factory=dict)
     task_bindings: dict[str, Path] = field(default_factory=dict)
     splits: dict[str, Path] = field(default_factory=dict)
 
@@ -83,6 +86,7 @@ class _BuiltinDatasetLayout:
     dataset_id: str
     root: Path
     card_path: Path | None = None
+    sources_path: Path | None = None
     schema_path: Path | None = None
     citation_path: Path | None = None
     bindings: _BuiltinBindingSet = field(default_factory=_BuiltinBindingSet)
@@ -91,153 +95,48 @@ class _BuiltinDatasetLayout:
 def _load_builtin_layout(layout_root: Path) -> _BuiltinDatasetLayout:
     root = layout_root.resolve()
     card_path = _optional_file(root / "card.yaml")
-    bindings_root = root / "bindings"
     return _BuiltinDatasetLayout(
         dataset_id=_read_declared_dataset_id(card_path, fallback=root.name),
         root=root,
         card_path=card_path,
+        sources_path=_optional_file(root / "sources.yaml"),
         schema_path=_optional_file(root / "schema.yaml"),
         citation_path=_optional_file(root / "citation.bib"),
         bindings=_BuiltinBindingSet(
-            configs=_binding_map(bindings_root / "configs"),
-            task_bindings=_binding_map(bindings_root / "task_bindings"),
-            splits=_binding_map(bindings_root / "splits"),
+            task_bindings=_binding_map(root / "tasks"),
+            splits=_binding_map(root / "splits"),
         ),
     )
 
 
-def _discover_builtin_layouts(builtin_root: Path) -> dict[str, _BuiltinDatasetLayout]:
+@cache
+def _load_builtin_layout_for_dataset(
+    builtin_root: Path,
+    dataset_id: str,
+) -> _BuiltinDatasetLayout | None:
     root = builtin_root.resolve()
-    layouts: dict[str, _BuiltinDatasetLayout] = {}
+    candidate = (root / dataset_id).resolve()
+    if candidate.parent != root or not candidate.is_dir():
+        return None
+    return _load_builtin_layout(candidate)
+
+
+def _builtin_root() -> Path:
+    return Path(__file__).resolve().parent / "builtin"
+
+
+def list_dataset_ids() -> tuple[str, ...]:
+    """Return all registered built-in dataset identifiers in sorted order."""
+    root = _builtin_root().resolve()
     if not root.exists():
-        return layouts
-    for candidate in sorted(root.iterdir()):
-        if not candidate.is_dir() or candidate.name.startswith("_"):
-            continue
-        layout = _load_builtin_layout(candidate)
-        layouts[str(layout.dataset_id)] = layout
-    return layouts
-
-
-@lru_cache(maxsize=None)
-def _load_builtin_layouts(builtin_root: Path) -> dict[str, _BuiltinDatasetLayout]:
-    return _discover_builtin_layouts(builtin_root.resolve())
-
-
-def _get_builtin_layout(builtin_root: Path, dataset_id: str) -> _BuiltinDatasetLayout | None:
-    return _load_builtin_layouts(builtin_root.resolve()).get(dataset_id)
-
-
-@dataclass(frozen=True)
-class DatasetAccessInfo:
-    """How one dataset can be accessed."""
-
-    kind: Literal["public_download", "application_required", "manual_only"]
-    public_urls: tuple[str, ...] = field(default_factory=tuple)
-    application_url: str | None = None
-    note: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "public_urls": list(self.public_urls),
-            "application_url": self.application_url,
-            "note": self.note,
-        }
-
-
-@dataclass(frozen=True)
-class DatasetLicenseInfo:
-    """License metadata used for download policy decisions."""
-
-    name: str = ""
-    spdx_id: str | None = None
-    source_url: str | None = None
-    redistribution_allowed: bool = False
-    note: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "spdx_id": self.spdx_id,
-            "source_url": self.source_url,
-            "redistribution_allowed": self.redistribution_allowed,
-            "note": self.note,
-        }
-
-
-@dataclass(frozen=True)
-class DatasetDownloadPolicy:
-    """Policy for whether OctoSense may automate dataset preparation."""
-
-    allow_automated_download: bool = False
-    requires_explicit_opt_in: bool = True
-    supported_parts: tuple[str, ...] = field(default_factory=tuple)
-    note: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "allow_automated_download": self.allow_automated_download,
-            "requires_explicit_opt_in": self.requires_explicit_opt_in,
-            "supported_parts": list(self.supported_parts),
-            "note": self.note,
-        }
-
-
-@dataclass(frozen=True)
-class DatasetPaperInfo:
-    """Paper metadata for one dataset."""
-
-    title: str
-    url: str
-    authors: tuple[str, ...]
-    citation_text: str
-    citation_bibtex: str
-
-
-@dataclass(frozen=True)
-class DatasetStoragePolicy:
-    """Default on-disk storage contract for one dataset."""
-
-    default_root_subdir: str
-    canonical_display_name: str | None = None
-    downloads_dirname: str = "_downloads"
-    cache_dirname: str = "_octosense_cache"
-
-
-@dataclass(frozen=True)
-class DatasetCard:
-    """Queryable dataset card for the datasets public surface."""
-
-    dataset_id: str
-    display_name: str
-    modalities: tuple[str, ...]
-    access: DatasetAccessInfo
-    paper: DatasetPaperInfo
-    storage: DatasetStoragePolicy
-    license: DatasetLicenseInfo = field(default_factory=DatasetLicenseInfo)
-    download: DatasetDownloadPolicy = field(default_factory=DatasetDownloadPolicy)
-    metadata: dict[str, Any] = field(default_factory=dict)
-    supported_variants: tuple[str, ...] = field(default_factory=tuple)
-    variants: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    @property
-    def default_root_subdir(self) -> str:
-        return self.storage.default_root_subdir
-
-
-@dataclass(frozen=True)
-class DatasetDownloadConfig:
-    """Catalog-owned raw and structured download metadata for one dataset card."""
-
-    dataset_id: str
-    handler: str | None = None
-    sources: tuple[dict[str, Any], ...] = field(default_factory=tuple)
-    parts: dict[str, dict[str, Any]] = field(default_factory=dict)
-    raw_payload: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict[str, Any]:
-        return _copy_catalog_value(self.raw_payload)
+        return ()
+    return tuple(
+        sorted(
+            candidate.name
+            for candidate in root.iterdir()
+            if candidate.is_dir() and not candidate.name.startswith("_")
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -251,6 +150,7 @@ class DatasetSchema:
     fields: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this record as a dictionary suitable for metadata consumers."""
         return {
             "dataset_id": self.dataset_id,
             "schema_version": self.schema_version,
@@ -260,43 +160,56 @@ class DatasetSchema:
         }
 
 
-def _datasets_root() -> Path:
-    return Path(__file__).resolve().parent
-
-
-def _builtin_root() -> Path:
-    return _datasets_root() / "builtin"
-
-
-def _catalog_dataset_ids() -> tuple[str, ...]:
-    return tuple(sorted(_load_builtin_layouts(_builtin_root())))
-
-
 def _binding_paths(
     dataset_id: str,
     *,
     binding_kind: DatasetBindingKind,
 ) -> dict[str, Path]:
-    layout = _get_builtin_layout(_builtin_root(), dataset_id)
+    layout = _load_builtin_layout_for_dataset(_builtin_root(), dataset_id)
     if layout is None:
         raise ValueError(
             f"Dataset '{dataset_id}' is missing builtin catalog metadata under datasets/builtin."
         )
-    if binding_kind == "config":
-        return dict(layout.bindings.configs)
-    if binding_kind == "task_binding":
+    if binding_kind == "task":
         return dict(layout.bindings.task_bindings)
     if binding_kind == "split_scheme":
         return dict(layout.bindings.splits)
     raise ValueError(f"Unsupported dataset binding kind '{binding_kind}'.")
 
 
-def _binding_inventory(
-    dataset_id: str,
-    *,
-    binding_kind: DatasetBindingKind,
-) -> tuple[str, ...]:
-    return tuple(sorted(_binding_paths(dataset_id, binding_kind=binding_kind)))
+def get_dataset_label_metadata(dataset_id: str, filename: str) -> dict[str, Any]:
+    """Read a named vocabulary or subset declaration from the dataset's metadata directory."""
+    layout = _load_builtin_layout_for_dataset(_builtin_root(), dataset_id)
+    if layout is None:
+        raise KeyError(f"Unknown dataset_id {dataset_id!r}")
+    if not isinstance(filename, str) or not filename.endswith("-label.yaml"):
+        raise ValueError(f"{dataset_id} label_file must be a *-label.yaml filename: {filename!r}")
+    directory = layout.root / "metadata"
+    path = (directory / filename).resolve()
+    if filename != Path(filename).name or path.parent != directory:
+        raise ValueError(f"{dataset_id} label_file must be inside metadata/: {filename!r}")
+    data = _load_yaml_mapping(path)
+    if ("labels" in data) == ("label_file" in data):
+        raise ValueError(f"{path} must declare either labels or a parent label_file.")
+    labels = data.get("labels")
+    if "labels" in data and (
+        not isinstance(labels, list)
+        or not labels
+        or not all(isinstance(name, str) and name.strip() for name in labels)
+        or len(set(labels)) != len(labels)
+    ):
+        raise ValueError(f"{path} must declare unique, non-empty string labels.")
+    return data
+
+
+def _declared_labels(dataset_id: str, filename: str) -> list[str]:
+    metadata = get_dataset_label_metadata(dataset_id, filename)
+    # A subset uses its parent vocabulary's indices, including gaps in the subset.
+    if "label_file" in metadata:
+        metadata = get_dataset_label_metadata(dataset_id, metadata["label_file"])
+        if "labels" not in metadata:
+            raise ValueError(f"{dataset_id}/{filename} must reference a file containing labels.")
+    return cast(list[str], metadata["labels"])
 
 
 def _binding_payload(
@@ -304,167 +217,64 @@ def _binding_payload(
     *,
     binding_kind: DatasetBindingKind,
     binding_id: str,
+    variant: str | None,
 ) -> dict[str, Any]:
     bindings = _binding_paths(dataset_id, binding_kind=binding_kind)
     path = bindings.get(binding_id)
     if path is not None:
         payload = _load_yaml_mapping(path)
+        if binding_kind == "task":
+            if variant is not None and variant not in get_dataset_card(dataset_id).variants:
+                raise ValueError(f"Unknown variant {variant!r} for dataset {dataset_id!r}.")
+            filename = payload.get("label_file")
+            if variant is not None and "label_files" in payload:
+                by_variant = payload["label_files"]
+                if not isinstance(by_variant, dict):
+                    raise ValueError(f"{path} label_files must map variants to filenames.")
+                filename = by_variant.get(variant, filename)
+                if filename is None:
+                    raise ValueError(f"{path} is missing a label_file for variant {variant!r}.")
+            if filename is not None:
+                payload["labels"] = _declared_labels(dataset_id, filename)
         return {"binding_id": str(binding_id), **payload}
 
-    available = ", ".join(_binding_inventory(dataset_id, binding_kind=binding_kind)) or "<none>"
+    available = ", ".join(sorted(bindings)) or "<none>"
     raise KeyError(
-        f"Unknown {_binding_label(binding_kind)} '{binding_id}' for dataset "
+        f"Unknown {binding_kind} '{binding_id}' for dataset "
         f"'{dataset_id}'. Available: {available}"
     )
 
 
-def _load_access_info(payload: dict[str, Any]) -> DatasetAccessInfo:
-    return DatasetAccessInfo(
-        kind=str(payload["kind"]),
-        public_urls=tuple(str(url) for url in payload.get("public_urls", [])),
-        application_url=(
-            None
-            if payload.get("application_url") in {None, ""}
-            else str(payload["application_url"])
-        ),
-        note=str(payload.get("note", "")),
-    )
-
-
-def _load_license_info(payload: dict[str, Any]) -> DatasetLicenseInfo:
-    return DatasetLicenseInfo(
-        name=str(payload.get("name", "")),
-        spdx_id=(None if payload.get("spdx_id") in {None, ""} else str(payload["spdx_id"])),
-        source_url=(
-            None if payload.get("source_url") in {None, ""} else str(payload["source_url"])
-        ),
-        redistribution_allowed=bool(payload.get("redistribution_allowed", False)),
-        note=str(payload.get("note", "")),
-    )
-
-
-def _load_download_policy(payload: dict[str, Any]) -> DatasetDownloadPolicy:
-    return DatasetDownloadPolicy(
-        allow_automated_download=bool(payload.get("allow_automated_download", False)),
-        requires_explicit_opt_in=bool(payload.get("requires_explicit_opt_in", True)),
-        supported_parts=tuple(str(part) for part in payload.get("supported_parts", [])),
-        note=str(payload.get("note", "")),
-    )
-
-
-def _load_storage_policy(payload: dict[str, Any]) -> DatasetStoragePolicy:
-    return DatasetStoragePolicy(
-        default_root_subdir=str(payload["default_root_subdir"]),
-        canonical_display_name=(
-            None
-            if payload.get("canonical_display_name") in {None, ""}
-            else str(payload["canonical_display_name"])
-        ),
-        downloads_dirname=str(payload.get("downloads_dirname", "_downloads")),
-        cache_dirname=str(payload.get("cache_dirname", "_octosense_cache")),
-    )
-
-
-def _load_paper_info(payload: dict[str, Any], *, bibtex_path: Path) -> DatasetPaperInfo:
-    return DatasetPaperInfo(
-        title=str(payload["title"]),
-        url=str(payload["url"]),
-        authors=tuple(str(author) for author in payload.get("authors", [])),
-        citation_text=str(payload["citation_text"]),
-        citation_bibtex=bibtex_path.read_text(encoding="utf-8").strip(),
-    )
-
-
-def _copy_catalog_value(value: Any) -> Any:
+def _copy_catalog_value[CatalogValue](value: CatalogValue) -> CatalogValue:
     if isinstance(value, dict):
-        return {str(key): _copy_catalog_value(item) for key, item in value.items()}
+        copied_mapping = {str(key): _copy_catalog_value(item) for key, item in value.items()}
+        return cast(CatalogValue, copied_mapping)
     if isinstance(value, list):
-        return [_copy_catalog_value(item) for item in value]
+        copied_list = [_copy_catalog_value(item) for item in value]
+        return cast(CatalogValue, copied_list)
     return value
 
 
-def _normalize_download_source_list(value: Any, *, field_name: str) -> tuple[dict[str, Any], ...]:
-    if value is None or value == "":
-        return ()
-    if not isinstance(value, list):
-        raise ValueError(f"Expected list field '{field_name}' in dataset card download config.")
-    normalized: list[dict[str, Any]] = []
-    for index, item in enumerate(value):
-        if not isinstance(item, dict):
-            raise ValueError(
-                f"Expected mapping entry '{field_name}[{index}]' in dataset card download config."
-            )
-        normalized.append(_copy_catalog_value(item))
-    return tuple(normalized)
-
-
-def _normalize_download_parts(value: Any, *, field_name: str) -> dict[str, dict[str, Any]]:
-    if value is None or value == "":
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"Expected mapping field '{field_name}' in dataset card download config.")
-    normalized: dict[str, dict[str, Any]] = {}
-    for key, item in value.items():
-        if not isinstance(item, dict):
-            raise ValueError(
-                f"Expected mapping entry '{field_name}.{key}' in dataset card download config."
-            )
-        normalized[str(key)] = _copy_catalog_value(item)
-    return normalized
-
-
-def _load_dataset_download_config(
-    dataset_id: str,
-    *,
-    card_path: Path,
-    payload: Any,
-) -> DatasetDownloadConfig:
-    if payload is None or payload == "":
-        normalized_payload: dict[str, Any] = {}
-    elif isinstance(payload, dict):
-        normalized_payload = _copy_catalog_value(payload)
-    else:
-        raise ValueError(f"Expected mapping field 'download' in {card_path}")
-    handler = normalized_payload.get("handler")
-    normalized_handler = None if handler in {None, ""} else str(handler)
-    return DatasetDownloadConfig(
-        dataset_id=dataset_id,
-        handler=normalized_handler,
-        sources=_normalize_download_source_list(
-            normalized_payload.get("sources"),
-            field_name="download.sources",
-        ),
-        parts=_normalize_download_parts(
-            normalized_payload.get("parts"),
-            field_name="download.parts",
-        ),
-        raw_payload=normalized_payload,
-    )
-
-
-def _load_variant_payloads(
-    dataset_id: str,
-) -> dict[str, dict[str, Any]]:
-    layout = _get_builtin_layout(_builtin_root(), dataset_id)
-    if layout is None:
-        raise ValueError(
-            f"Dataset '{dataset_id}' is missing builtin catalog metadata under datasets/builtin."
-        )
-    variants: dict[str, dict[str, Any]] = {}
-    for binding_id, path in sorted(layout.bindings.configs.items()):
-        payload = _load_yaml_mapping(path)
-        if payload.get("variant_key") in {None, ""}:
-            raise ValueError(
-                f"Dataset config binding '{binding_id}' must declare 'variant_key' explicitly."
-            )
-        variant_key = str(payload["variant_key"])
-        normalized = dict(payload)
-        if normalized.get("variant") in {None, ""}:
-            raise ValueError(
-                f"Dataset config binding '{binding_id}' must declare 'variant' explicitly."
-            )
-        variants[variant_key] = normalized
-    return variants
+def _resolve_schema_label_files(fields: dict[str, Any], dataset_id: str) -> None:
+    """Expand vocabulary references in place, preserving the public schema field shapes."""
+    for key, value in fields.items():
+        if not isinstance(value, dict):
+            continue
+        if "label_file" not in value:
+            _resolve_schema_label_files(value, dataset_id)
+            continue
+        labels = _declared_labels(dataset_id, value["label_file"])
+        match value.get("format", "labels"):
+            case "labels":
+                fields[key] = labels
+            case "id_to_name":
+                # Catalog schemas expose string mapping keys, including numeric source IDs.
+                start = value.get("start_index", 0)
+                fields[key] = {str(i): name for i, name in enumerate(labels, start)}
+            case "name_to_id":
+                fields[key] = {name: i for i, name in enumerate(labels)}
+            case unknown:
+                raise ValueError(f"Unknown label format {unknown!r} for {dataset_id}.{key}.")
 
 
 def _load_dataset_schema(
@@ -481,13 +291,18 @@ def _load_dataset_schema(
         raise ValueError(f"Dataset '{dataset_id}' is missing builtin schema.yaml.")
     payload = _load_yaml_mapping(schema_path)
     if "fields" not in payload:
-        raise ValueError(f"Dataset schema {schema_path} must declare top-level mapping field 'fields'.")
+        raise ValueError(
+            f"Dataset schema {schema_path} must declare top-level mapping field 'fields'."
+        )
     fields_payload = payload["fields"]
     if not isinstance(fields_payload, dict):
         raise ValueError(f"Expected mapping field 'fields' in {schema_path}")
     if not fields_payload:
-        raise ValueError(f"Dataset schema {schema_path} must declare at least one structured field.")
+        raise ValueError(
+            f"Dataset schema {schema_path} must declare at least one structured field."
+        )
     fields = _copy_catalog_value(fields_payload)
+    _resolve_schema_label_files(fields, dataset_id)
     declared_dataset_id = payload.get("dataset_id")
     if declared_dataset_id not in {None, ""} and str(declared_dataset_id) != dataset_id:
         raise ValueError(
@@ -496,12 +311,20 @@ def _load_dataset_schema(
         )
     schema_version = payload.get("schema_version")
     if schema_version in {None, ""}:
-        raise ValueError(f"Dataset schema {schema_path} must declare top-level integer 'schema_version'.")
+        raise ValueError(
+            f"Dataset schema {schema_path} must declare top-level integer 'schema_version'."
+        )
+    if not isinstance(schema_version, (str, int, float)):
+        raise ValueError(
+            f"Dataset schema {schema_path} must declare integer 'schema_version', "
+            f"got {schema_version!r}."
+        )
     try:
         normalized_schema_version = int(schema_version)
     except (TypeError, ValueError) as exc:
         raise ValueError(
-            f"Dataset schema {schema_path} must declare integer 'schema_version', got {schema_version!r}."
+            f"Dataset schema {schema_path} must declare integer 'schema_version', "
+            f"got {schema_version!r}."
         ) from exc
     variant = None if payload.get("variant") in {None, ""} else str(payload["variant"])
     summary_value = fields.get("summary", "")
@@ -527,7 +350,7 @@ def _load_dataset_card(
     dataset_id: str,
     *,
     layout: _BuiltinDatasetLayout | None,
-) -> tuple[str, dict[str, Any], DatasetCard]:
+) -> DatasetCard:
     if layout is None:
         raise ValueError(
             f"Dataset '{dataset_id}' is missing builtin catalog metadata under datasets/builtin."
@@ -539,105 +362,222 @@ def _load_dataset_card(
     bibtex_path = layout.citation_path
     if bibtex_path is None:
         raise ValueError(f"Dataset '{dataset_id}' is missing builtin citation.bib.")
-    supported_modalities = tuple(str(item) for item in card_payload.get("modalities", []))
-    variant_payloads = _load_variant_payloads(dataset_id)
-    metadata = {}
-    raw_metadata = card_payload.get("metadata")
-    if raw_metadata is not None:
-        if not isinstance(raw_metadata, dict):
-            raise ValueError(f"Expected mapping field 'metadata' in {card_path}")
-        metadata = dict(raw_metadata)
-
-    paper_payload = card_payload.get("paper", {})
-    if not isinstance(paper_payload, dict):
-        raise ValueError(f"Expected mapping field 'paper' in {card_path}")
-
-    card = DatasetCard(
-        dataset_id=dataset_id,
-        display_name=str(card_payload["display_name"]),
-        modalities=supported_modalities,
-        access=_load_access_info(dict(card_payload.get("access", {}))),
-        paper=_load_paper_info(dict(paper_payload), bibtex_path=bibtex_path),
-        storage=_load_storage_policy(dict(card_payload.get("storage", {}))),
-        license=_load_license_info(dict(card_payload.get("license", {}))),
-        download=_load_download_policy(dict(card_payload.get("download", {}))),
-        metadata=metadata,
-        supported_variants=tuple(str(item) for item in card_payload.get("supported_variants", [])),
-        variants=variant_payloads,
-    )
-    return dataset_id, card_payload, card
-
-
-@lru_cache(maxsize=1)
-def dataset_cards() -> dict[str, DatasetCard]:
-    cards: dict[str, DatasetCard] = {}
-    for dataset_id in _catalog_dataset_ids():
-        layout = _get_builtin_layout(_builtin_root(), dataset_id)
-        _, _, card = _load_dataset_card(dataset_id, layout=layout)
-        cards[dataset_id] = card
-    return cards
-
-
-@lru_cache(maxsize=1)
-def dataset_schemas() -> dict[str, DatasetSchema]:
-    schemas: dict[str, DatasetSchema] = {}
-    for dataset_id in _catalog_dataset_ids():
-        layout = _get_builtin_layout(_builtin_root(), dataset_id)
-        schemas[dataset_id] = _load_dataset_schema(dataset_id, layout=layout)
-    return schemas
-
-
-@lru_cache(maxsize=1)
-def dataset_download_configs() -> dict[str, DatasetDownloadConfig]:
-    configs: dict[str, DatasetDownloadConfig] = {}
-    for dataset_id in _catalog_dataset_ids():
-        layout = _get_builtin_layout(_builtin_root(), dataset_id)
-        if layout is None or layout.card_path is None:
-            raise ValueError(
-                f"Dataset '{dataset_id}' is missing builtin catalog metadata under datasets/builtin."
-            )
-        card_payload = _load_yaml_mapping(layout.card_path)
-        configs[dataset_id] = _load_dataset_download_config(
-            dataset_id,
-            card_path=layout.card_path,
-            payload=card_payload.get("download"),
+    if card_payload.get("schema_version") != 1:
+        raise ValueError(
+            f"Dataset '{dataset_id}' card.yaml must declare schema_version: 1 "
+            f"(got {card_payload.get('schema_version')!r})."
         )
-    return configs
+    if layout.sources_path is None:
+        raise ValueError(f"Dataset '{dataset_id}' is missing builtin sources.yaml.")
+    sources_payload = _load_yaml_mapping(layout.sources_path)
+    card = parse_card(
+        card_payload,
+        citation_bibtex=bibtex_path.read_text(encoding="utf-8").strip(),
+        sources_payload=sources_payload,
+    )
+    if card.dataset_id != dataset_id:
+        raise ValueError(
+            f"card dataset_id {card.dataset_id!r} does not match directory {dataset_id!r}"
+        )
+    if card.default.task not in layout.bindings.task_bindings:
+        raise ValueError(
+            f"card default.task {card.default.task!r} is missing from "
+            f"tasks/ for dataset {dataset_id!r}"
+        )
+    return card
 
 
-_DATASET_CARD_CACHE: dict[str, DatasetCard] = dict(dataset_cards())
-_DATASET_DOWNLOAD_CONFIG_CACHE: dict[str, DatasetDownloadConfig] = dict(dataset_download_configs())
-_DATASET_SCHEMA_CACHE: dict[str, DatasetSchema] = dict(dataset_schemas())
+def _build_capability_manifests(
+    dataset_id: str,
+    *,
+    card: DatasetCard,
+    task_binding_payloads: dict[str, dict[str, Any]],
+    build_owner: str,
+) -> tuple[DatasetCapabilityManifest, ...]:
+    declared_modalities = tuple(card.modalities)
+    manifests: list[DatasetCapabilityManifest] = []
+    for variant_name, variant_obj in sorted(card.variants.items()):
+        reps_by_modality: dict[str, set[str]] = {}
+        for stream_key in variant_obj.sources:
+            parts = stream_key.split("/")
+            mod_name = parts[0]
+            rep_name = parts[-1]
+            reps_by_modality.setdefault(mod_name, set()).add(rep_name)
+        for mod_name in sorted(reps_by_modality):
+            missing = tuple(m for m in declared_modalities if m != mod_name)
+            for task_id, task_payload in sorted(task_binding_payloads.items()):
+                allowed_variants = task_payload.get("variants")
+                if allowed_variants and variant_name not in {str(v) for v in allowed_variants}:
+                    continue
+                allowed_modalities = task_payload.get("modalities")
+                if allowed_modalities and mod_name not in {str(m) for m in allowed_modalities}:
+                    continue
+                allowed_reps = task_payload.get("representations")
+                if allowed_reps and not (
+                    reps_by_modality[mod_name] & {str(r) for r in allowed_reps}
+                ):
+                    continue
+                manifests.append(
+                    DatasetCapabilityManifest(
+                        dataset_id=dataset_id,
+                        declared_modalities=declared_modalities,
+                        materialized_modalities=(mod_name,),
+                        variant=variant_name,
+                        task=task_id,
+                        adapter_owner=DEFAULT_CAPABILITY_ADAPTER_OWNER,
+                        build_owner=build_owner,
+                        view_mode="one_view_one_modality",
+                        fusion_capability="none",
+                        declaration_evidence_level="sidecar_declared",
+                        registration_state="unknown",
+                        materialization_state="sidecar_declared",
+                        fusion_evidence_state="sidecar_declared",
+                        verification_state="unknown",
+                        comparability_state="unknown",
+                        evidence=("card:card.yaml", f"task:{task_id}"),
+                        sample_limited=None,
+                        implementation_extra=(),
+                        missing_modality=missing,
+                    )
+                )
+    return tuple(manifests)
+
+
+def _load_dataset_capability_manifests(
+    dataset_id: str,
+    *,
+    layout: _BuiltinDatasetLayout | None,
+) -> tuple[DatasetCapabilityManifest, ...]:
+    if layout is None:
+        raise ValueError(
+            f"Dataset '{dataset_id}' is missing builtin catalog metadata under datasets/builtin."
+        )
+    if layout.card_path is None:
+        raise ValueError(f"Dataset '{dataset_id}' is missing builtin card.yaml.")
+
+    card_payload = _load_yaml_mapping(layout.card_path)
+    task_binding_payloads = {
+        binding_id: _load_yaml_mapping(path)
+        for binding_id, path in sorted(layout.bindings.task_bindings.items())
+    }
+    build_owner = f"octosense.datasets.builtin.{dataset_id}.build"
+    if card_payload.get("schema_version") != 1:
+        raise ValueError(
+            f"Dataset '{dataset_id}' card.yaml must declare schema_version: 1 "
+            f"(got {card_payload.get('schema_version')!r})."
+        )
+    sources_payload = (
+        _load_yaml_mapping(layout.sources_path) if layout.sources_path is not None else None
+    )
+    return _build_capability_manifests(
+        dataset_id,
+        card=parse_card(card_payload, sources_payload=sources_payload),
+        task_binding_payloads=task_binding_payloads,
+        build_owner=build_owner,
+    )
+
+
+@cache
+def _dataset_cards() -> dict[str, DatasetCard]:
+    root = _builtin_root()
+    return {
+        dataset_id: _load_dataset_card(
+            dataset_id, layout=_load_builtin_layout_for_dataset(root, dataset_id)
+        )
+        for dataset_id in list_dataset_ids()
+    }
+
+
+@cache
+def _dataset_schemas() -> dict[str, DatasetSchema]:
+    root = _builtin_root()
+    return {
+        dataset_id: _load_dataset_schema(
+            dataset_id, layout=_load_builtin_layout_for_dataset(root, dataset_id)
+        )
+        for dataset_id in list_dataset_ids()
+    }
+
+
+def dataset_cards() -> dict[str, DatasetCard]:
+    """Return a copy of the index of all built-in catalog cards."""
+    return dict(_dataset_cards())
+
+
+def dataset_schemas() -> dict[str, DatasetSchema]:
+    """Return a copy of the index of all built-in sample schemas."""
+    return dict(_dataset_schemas())
+
+
+@cache
+def _dataset_capabilities_for(dataset_id: str) -> tuple[DatasetCapabilityManifest, ...]:
+    layout = _load_builtin_layout_for_dataset(_builtin_root(), dataset_id)
+    return _load_dataset_capability_manifests(
+        dataset_id,
+        layout=layout,
+    )
+
+
+def reset_catalog_caches() -> None:
+    """Refresh process-local builtin catalog caches after sidecar edits."""
+    from octosense.datasets.core.metadata_contract import get_metadata_field_contract
+
+    _load_builtin_layout_for_dataset.cache_clear()
+    _dataset_capabilities_for.cache_clear()
+    _dataset_cards.cache_clear()
+    _dataset_schemas.cache_clear()
+    get_metadata_field_contract.cache_clear()
+    _dataset_cards()
+    _dataset_schemas()
 
 
 def get_dataset_card(dataset_id: str) -> DatasetCard:
+    """Return the cached catalog card for ``dataset_id``; raise ``KeyError`` if unknown.
+
+    Args:
+        dataset_id (str): Registered dataset identifier.
+    """
+    cards = _dataset_cards()
     try:
-        return _DATASET_CARD_CACHE[dataset_id]
+        return cards[dataset_id]
     except KeyError as exc:
-        available = ", ".join(sorted(_DATASET_CARD_CACHE))
+        available = ", ".join(sorted(cards))
         raise KeyError(f"Unknown dataset_id '{dataset_id}'. Available: {available}") from exc
 
 
 def get_dataset_schema(dataset_id: str) -> DatasetSchema:
+    """Return the cached sample schema for ``dataset_id``; raise ``KeyError`` if unknown.
+
+    Args:
+        dataset_id (str): Registered dataset identifier.
+    """
+    schemas = _dataset_schemas()
     try:
-        return _DATASET_SCHEMA_CACHE[dataset_id]
+        return schemas[dataset_id]
     except KeyError as exc:
-        available = ", ".join(sorted(_DATASET_SCHEMA_CACHE))
+        available = ", ".join(sorted(schemas))
         raise KeyError(f"Unknown dataset_id '{dataset_id}'. Available: {available}") from exc
 
 
-def get_dataset_schema_fields(dataset_id: str) -> dict[str, Any]:
-    """Return the canonical structured ``fields`` payload for one builtin dataset schema."""
+def describe_dataset_capabilities(dataset_id: str) -> tuple[DatasetCapabilityManifest, ...]:
+    """Return the declared support matrix for one registered dataset.
 
-    return _copy_catalog_value(get_dataset_schema(dataset_id).fields)
-
-
-def get_dataset_download_config(dataset_id: str) -> DatasetDownloadConfig:
+    Args:
+        dataset_id (str): Registered dataset identifier.
+    """
     try:
-        return _DATASET_DOWNLOAD_CONFIG_CACHE[dataset_id]
-    except KeyError as exc:
-        available = ", ".join(sorted(_DATASET_DOWNLOAD_CONFIG_CACHE))
+        return _dataset_capabilities_for(dataset_id)
+    except ValueError as exc:
+        available = ", ".join(list_dataset_ids())
         raise KeyError(f"Unknown dataset_id '{dataset_id}'. Available: {available}") from exc
+
+
+def list_dataset_capabilities() -> dict[str, tuple[DatasetCapabilityManifest, ...]]:
+    """Return capability dictionaries for all registered dataset identifiers."""
+    return {
+        dataset_id: describe_dataset_capabilities(dataset_id)
+        for dataset_id in list_dataset_ids()
+    }
 
 
 def list_dataset_binding_ids(
@@ -647,7 +587,7 @@ def list_dataset_binding_ids(
 ) -> tuple[str, ...]:
     """List declared sidecar ids for one builtin dataset binding family."""
 
-    return _binding_inventory(dataset_id, binding_kind=binding_kind)
+    return tuple(sorted(_binding_paths(dataset_id, binding_kind=binding_kind)))
 
 
 def get_dataset_binding_payload(
@@ -655,8 +595,9 @@ def get_dataset_binding_payload(
     *,
     binding_kind: DatasetBindingKind,
     binding_id: str,
+    variant: str | None = None,
 ) -> dict[str, Any]:
-    """Read one builtin binding sidecar payload by canonical binding id only."""
+    """Read a binding and resolve its shared or variant-specific packaged vocabulary."""
 
     candidate = str(binding_id).strip()
     if not candidate:
@@ -666,25 +607,72 @@ def get_dataset_binding_payload(
             dataset_id,
             binding_kind=binding_kind,
             binding_id=candidate,
+            variant=variant,
         )
     )
 
+
+def resolve_dataset_task(
+    dataset_id: str,
+    task: str | None,
+    *,
+    variant: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Resolve a dataset task name or an unambiguous canonical task ID."""
+    binding_ids = list_dataset_binding_ids(dataset_id, binding_kind="task")
+    if task is not None and not isinstance(task, str):
+        raise TypeError(f"Dataset task must be a string or None, got {type(task).__name__}.")
+    candidate = get_dataset_card(dataset_id).default.task if task is None else task.strip()
+    if candidate in binding_ids:
+        return candidate, get_dataset_binding_payload(
+            dataset_id, binding_kind="task", binding_id=candidate, variant=variant
+        )
+
+    matches: list[tuple[str, dict[str, Any]]] = []
+    for binding_id in binding_ids:
+        payload = get_dataset_binding_payload(
+            dataset_id, binding_kind="task", binding_id=binding_id, variant=variant
+        )
+        if payload["task_id"] == candidate:
+            matches.append((binding_id, payload))
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        names = [binding_id for binding_id, _ in matches]
+        raise ValueError(
+            f"Task {task!r} matches multiple tasks for dataset {dataset_id!r}. "
+            f"Choose one of {names!r}."
+        )
+    raise ValueError(
+        f"Unsupported task {task!r} for dataset {dataset_id!r}. "
+        f"Supported tasks: {list(binding_ids)!r}."
+    )
+
+
 __all__ = [
     "DatasetAccessInfo",
+    "DatasetCapabilityManifest",
     "DatasetCard",
-    "DatasetDownloadConfig",
     "DatasetDownloadPolicy",
     "DatasetLicenseInfo",
     "DatasetPaperInfo",
     "DatasetSchema",
     "DatasetStoragePolicy",
+    "DefaultSelection",
+    "ModalitySpec",
+    "RepresentationSpec",
+    "SourceFile",
+    "VariantSpec",
     "dataset_cards",
-    "dataset_download_configs",
     "dataset_schemas",
-    "get_dataset_card",
+    "describe_dataset_capabilities",
     "get_dataset_binding_payload",
-    "get_dataset_download_config",
+    "get_dataset_card",
+    "get_dataset_label_metadata",
     "get_dataset_schema",
-    "get_dataset_schema_fields",
     "list_dataset_binding_ids",
+    "list_dataset_capabilities",
+    "list_dataset_ids",
+    "reset_catalog_caches",
+    "resolve_dataset_task",
 ]

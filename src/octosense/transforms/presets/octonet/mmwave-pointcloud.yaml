@@ -1,0 +1,16 @@
+preset_id: octonet/mmwave-pointcloud
+defaults:
+  target_time: 54
+  target_points: 150
+contracts:
+  default:
+    axes: [channel, time, point]
+    dtype_kind: real
+    layout: BCHW
+variants:
+  default:
+    steps:
+      - operator_id: OctonetMMWavePointCloudInput
+        params:
+          target_time: $target_time
+          target_points: $target_points

@@ -1,0 +1,7 @@
+description: Official CSI-Bench cross-device evaluation split (train_id, val_id, test_cross_device) for Multitask tasks.
+strategy: manifest
+file: cross_device.parquet
+splits:
+- train
+- val
+- test

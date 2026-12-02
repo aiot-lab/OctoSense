@@ -1,597 +1,713 @@
-"""Ingest owner for the XRFV2 builtin dataset."""
+"""Official population dataset for XRF V2 Wi-Fi CSI amplitude recordings."""
 
 from __future__ import annotations
 
 import csv
-import json
-from dataclasses import dataclass
+import hashlib
+from collections.abc import Mapping
 from functools import lru_cache
+from numbers import Integral, Real
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import h5py
+import numpy as np
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+import torch
 from torch.utils.data import Dataset
 
-from octosense.datasets.base import resolve_dataset_root
-from octosense.datasets.catalog import DatasetCard, get_dataset_card, get_dataset_schema_fields
-from octosense.datasets.core.schema import DatasetMetadata
-from octosense.io import readers as io_readers
-from octosense.io.tensor import RadioTensor
+from octosense.datasets.card import resolve_sources
+from octosense.datasets.catalog import (
+    get_dataset_binding_payload,
+    get_dataset_card,
+    get_dataset_schema,
+)
+from octosense.datasets.core.member_fields import metadata_int
+from octosense.datasets.core.schema import DatasetMetadata, builtin_dataset_metadata
+from octosense.datasets.core.task_binding import task_vocabulary_labels
+from octosense.io.profiles.wifi import build_centered_wifi_subcarrier_indices
+from octosense.io.readers._base import ReaderError
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
+
+DATASET_ID = "xrfv2"
+_PACKAGED_WIFI_PARQUET = Path(__file__).parent / "metadata" / "wifi.parquet"
+_XRFV2_FILE_EXTENSIONS = (".h5", ".hdf5")
+_XRFV2_MODALITY: Literal["wifi"] = "wifi"
+_XRFV2_READER_ID = "xrfv2/h5"
+_XRFV2_CAPTURE_DEVICE = "Wi-Fi"
+
+
+def _canonicalize_wifi_clip(sample: np.ndarray) -> np.ndarray:
+    array = np.asarray(sample, dtype=np.float32)
+    array = np.nan_to_num(array, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
+    if array.ndim == 0:
+        raise ReaderError("XRFV2 WiFi clip cannot be scalar")
+    if array.ndim == 2 and array.shape[1] == 270:
+        return array.reshape(int(array.shape[0]), 3, 3, 30).transpose(0, 3, 2, 1)
+    if array.ndim == 4 and array.shape[1:] == (3, 3, 30):
+        return array.transpose(0, 3, 2, 1)
+    if array.ndim == 4 and array.shape[1:] == (30, 3, 3):
+        return array
+    raise ReaderError(f"Unsupported XRFV2 WiFi clip shape: {array.shape}")
+
+
+def validate_xrfv2_h5(file_path: str | Path) -> tuple[bool, str]:
+    """Check that an existing source has a supported HDF5 filename extension."""
+    path = Path(file_path)
+    if not path.exists():
+        return False, f"File not found: {path}"
+    if path.suffix.lower() not in _XRFV2_FILE_EXTENSIONS:
+        return False, (
+            f"Invalid file extension: {path.suffix}. "
+            f"XRFV2 HDF5 decoder expects {', '.join(_XRFV2_FILE_EXTENSIONS)} files."
+        )
+    return True, ""
+
+
+def _load_xrfv2_clip_array(
+    path: Path,
+    *,
+    dataset_key: str | None,
+    base_index: int | None,
+    start: int,
+    end: int | None,
+) -> tuple[np.ndarray, str, str, tuple[int, int]]:
+    preferred_keys = [dataset_key] if dataset_key else ["wifi", "amp"]
+    with h5py.File(str(path), "r") as handle:
+        resolved_key = next((key for key in preferred_keys if key and key in handle), None)
+        if resolved_key is None:
+            known = ", ".join(sorted(handle.keys()))
+            raise ReaderError(
+                f"Unable to resolve XRFV2 payload dataset in {path}. Known keys: {known}"
+            )
+        dataset = handle[resolved_key]
+        if not isinstance(dataset, h5py.Dataset):
+            raise ReaderError(f"XRFV2 payload key is not a dataset: {resolved_key}")
+        layout = "processed" if resolved_key == "wifi" else "raw"
+        time_axis = 0 if base_index is None else 1
+        if dataset.ndim <= time_axis:
+            raise ReaderError("XRFV2 payload must retain a time axis after base selection")
+        clip_end = None if end is None else int(end)
+        first, stop, _ = slice(int(start), clip_end).indices(dataset.shape[time_axis])
+        # h5py requires nonnegative bounds; normalize Python's clipped and
+        # negative slices using only shape metadata before reading payload.
+        stop = max(first, stop)
+        time_slice = slice(first, stop)
+        selection = (time_slice,) if base_index is None else (int(base_index), time_slice)
+        clip = np.asarray(dataset[selection])
+    return clip, resolved_key, layout, (first, stop)
+
+
+def _build_xrfv2_clip_metadata(
+    path: Path,
+    clip: np.ndarray,
+    *,
+    dataset_key: str,
+    source_layout: str,
+    base_index: int | None,
+    start: int,
+    end: int,
+    nonfinite_sanitized_count: int = 0,
+) -> SignalMetadata:
+    num_time, num_subc, num_tx, num_rx = (int(dim) for dim in clip.shape)
+    subcarrier_indices = build_centered_wifi_subcarrier_indices(num_subc)
+    extra: dict[str, object] = {
+        "sample_path": str(path),
+        "source_layout": source_layout,
+        "source_key": dataset_key,
+        "base_index": base_index,
+        "clip_start": int(start),
+        "clip_end": int(end),
+        "raw_shape": [int(dim) for dim in clip.shape],
+        "raw_dtype": str(clip.dtype),
+        "nonfinite_sanitized_count": int(nonfinite_sanitized_count),
+        "dimension_names": ("time", "subc", "tx", "rx"),
+        "data_format": "float32[time,subc,tx,rx]",
+        "num_subc": num_subc,
+        "num_tx": num_tx,
+        "num_rx": num_rx,
+    }
+    if nonfinite_sanitized_count > 0:
+        extra["nonfinite_policy"] = "zero_imputed"
+    metadata = SignalMetadata(
+        modality=_XRFV2_MODALITY,
+        reader_id=_XRFV2_READER_ID,
+        capture_device=_XRFV2_CAPTURE_DEVICE,
+        extra=extra,
+    )
+    metadata.set_coord("time", np.arange(num_time, dtype=np.float64), unit="frame")
+    metadata.set_coord("subc", subcarrier_indices, unit="index")
+    metadata.set_coord("tx", np.arange(num_tx, dtype=np.float64), unit="index")
+    metadata.set_coord("rx", np.arange(num_rx, dtype=np.float64), unit="index")
+    return metadata
+
+
+def read_xrfv2_wifi_clip(
+    file_path: str | Path,
+    *,
+    dataset_key: str | None = None,
+    base_index: int | None = None,
+    start: int = 0,
+    end: int | None = None,
+    strict: bool = False,
+) -> RadioTensor:
+    """Read a selected XRF V2 HDF5 clip and canonicalize Wi-Fi dimensions."""
+    path = Path(file_path)
+    is_valid, msg = validate_xrfv2_h5(path)
+    if not is_valid:
+        raise ReaderError(msg)
+
+    raw_array, resolved_key, source_layout, (clip_start, clip_end) = _load_xrfv2_clip_array(
+        path,
+        dataset_key=dataset_key,
+        base_index=base_index,
+        start=start,
+        end=end,
+    )
+    raw_f32 = np.asarray(raw_array, dtype=np.float32)
+    nonfinite_count = int(raw_f32.size - np.count_nonzero(np.isfinite(raw_f32)))
+    if nonfinite_count > 0 and strict:
+        raise ReaderError(
+            f"XRFV2 WiFi clip in {path} contains {nonfinite_count} non-finite values"
+        )
+    canonical = _canonicalize_wifi_clip(raw_f32)
+    schema = build_axis_schema_for_modality(_XRFV2_MODALITY)
+    data = torch.from_numpy(canonical).float().contiguous()
+    metadata = _build_xrfv2_clip_metadata(
+        path,
+        canonical,
+        dataset_key=resolved_key,
+        source_layout=source_layout,
+        base_index=base_index,
+        start=clip_start,
+        end=clip_end,
+        nonfinite_sanitized_count=nonfinite_count,
+    )
+    rt = RadioTensor(data, schema, metadata=metadata)
+    rt.validate()
+    return rt
 
 
 @lru_cache(maxsize=1)
-def _xrfv2_card() -> DatasetCard:
-    return get_dataset_card("xrfv2")
-
-
-def _xrfv2_schema_fields() -> dict[str, object]:
-    return dict(get_dataset_schema_fields("xrfv2"))
-
-
-def _xrfv2_rf_profile() -> dict[str, object]:
-    profile = _xrfv2_schema_fields().get("rf_profile")
-    if not isinstance(profile, dict):
-        raise ValueError("XRFV2 schema.yaml must define mapping field 'rf_profile'")
-    return dict(profile)
-
-
-def _xrfv2_signal_profile() -> dict[str, object]:
-    profile = _xrfv2_schema_fields().get("signal_profile")
-    if not isinstance(profile, dict):
-        raise ValueError("XRFV2 schema.yaml must define mapping field 'signal_profile'")
-    return dict(profile)
-
-
-def _xrfv2_label_mapping_payload() -> dict[str, object]:
-    label_mapping = _xrfv2_schema_fields().get("label_mapping")
-    if not isinstance(label_mapping, dict):
+def _official_action_mapping() -> dict[int, int]:
+    """Load the official 34-to-30 action remapping table from schema.yaml."""
+    fields = get_dataset_schema(DATASET_ID).fields
+    label_mapping = fields.get("label_mapping")
+    if not isinstance(label_mapping, Mapping):
         raise ValueError("XRFV2 schema.yaml must define mapping field 'label_mapping'")
-    return dict(label_mapping)
+    raw_mapping = label_mapping.get("new_mapping")
+    if not isinstance(raw_mapping, Mapping):
+        raise ValueError("XRFV2 schema.yaml label_mapping must define 'new_mapping'")
+    mapping = {int(key): int(value) for key, value in raw_mapping.items()}
+    if (
+        len(mapping) != 34
+        or set(mapping) != set(range(34))
+        or set(mapping.values()) != set(range(30))
+    ):
+        raise ValueError("XRFV2 official action mapping must map raw IDs 0..33 onto 0..29")
+    return mapping
 
 
-def _require_string(payload: dict[str, object], key: str, *, owner: str) -> str:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define non-empty field '{key}'")
-    return str(value)
-
-
-def _require_float(payload: dict[str, object], key: str, *, owner: str) -> float:
-    value = payload.get(key)
-    if value in {None, ""}:
-        raise ValueError(f"{owner} must define numeric field '{key}'")
-    return float(value)
-
-
-def _xrfv2_variant_payload(variant_key: str) -> dict[str, object]:
-    resolved_variant_key = str(variant_key).strip()
-    if not resolved_variant_key:
-        raise ValueError("XRFV2 variant must be a non-empty canonical binding id.")
-
-    payload = _xrfv2_card().variants.get(resolved_variant_key)
-    if not isinstance(payload, dict):
-        available = ", ".join(sorted(_xrfv2_card().variants))
-        raise ValueError(
-            f"Unsupported XRFV2 variant '{resolved_variant_key}'. Available variants: {available}"
+def _resolve_raw_root(dataset_path: Path) -> Path:
+    candidates = (
+        dataset_path,
+        dataset_path / "WWADL_open",
+        dataset_path / "WWADL",
+        dataset_path / "XRFV2_processed" / "WWADL",
+    )
+    roots = [path for path in candidates if (path / "wifi").is_dir()]
+    if not roots:
+        raise FileNotFoundError(
+            "XRF V2 requires an official release root containing wifi/*.h5 "
+            f"(checked {dataset_path})"
         )
-    return payload
+    if len(roots) != 1:
+        raise ValueError("Expected exactly one XRF V2 release root containing wifi/*.h5")
+    return roots[0]
 
 
-XRFV2_DATASET_ID = _xrfv2_card().dataset_id
-_RF_PROFILE = _xrfv2_rf_profile()
-_SIGNAL_PROFILE = _xrfv2_signal_profile()
-_LABEL_MAPPING = _xrfv2_label_mapping_payload()
-XRFV2_WIFI_CENTER_FREQ = _require_float(
-    _RF_PROFILE,
-    "center_freq_hz",
-    owner="XRFV2 schema.yaml rf_profile",
-)
-XRFV2_WIFI_BANDWIDTH = _require_float(
-    _RF_PROFILE,
-    "bandwidth_hz",
-    owner="XRFV2 schema.yaml rf_profile",
-)
-XRFV2_DEFAULT_NEW_MAPPING: dict[int, int] = {
-    int(key): int(value) for key, value in dict(_LABEL_MAPPING.get("new_mapping", {})).items()
-}
-XRFV2_DEFAULT_ID_TO_ACTION: dict[int, str] = {
-    int(key): str(value) for key, value in dict(_LABEL_MAPPING.get("id_to_action", {})).items()
-}
+def _parse_nonnegative_int(raw: object) -> int | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return None
+    return int(text)
 
 
-@dataclass(frozen=True)
-class XRFV2ClipSample:
-    split: str
-    segment_index: int
-    start: int
-    end: int
-    action_id: int
-    mapped_action_id: int
-    base_index: int | None = None
-    source_file: str | None = None
-    volunteer_id: int | None = None
-    scene_id: int | None = None
+def _local_metadata_csv_files(dataset_path: Path, raw_root: Path) -> tuple[Path, ...]:
+    """Return optional local train.csv / test.csv files that may carry file-level metadata."""
+    candidate_dirs: list[Path] = []
+    for candidate in (raw_root, dataset_path, dataset_path / "XRFV2" / "XRFV2"):
+        resolved = candidate.resolve()
+        if resolved not in candidate_dirs:
+            candidate_dirs.append(resolved)
 
-    def sample_id(self) -> str:
-        parts = [f"split={self.split}"]
-        if self.base_index is not None:
-            parts.append(f"sample={self.base_index}")
-        if self.source_file is not None:
-            parts.append(f"file={self.source_file}")
-        if self.volunteer_id is not None:
-            parts.append(f"volunteer={self.volunteer_id}")
-        if self.scene_id is not None:
-            parts.append(f"scene={self.scene_id}")
-        parts.extend(
-            [
-                f"segment={self.segment_index}",
-                f"start={self.start}",
-                f"end={self.end}",
-                f"label={self.mapped_action_id}",
-            ]
+    for directory in candidate_dirs:
+        found = tuple(
+            path
+            for path in (directory / "train.csv", directory / "test.csv")
+            if path.is_file()
         )
-        return "|".join(parts)
-
-    def group_id(self) -> str:
-        if self.base_index is not None:
-            return f"split={self.split}|sample={self.base_index}"
-        if self.source_file is not None:
-            return f"split={self.split}|file={self.source_file}"
-        return f"split={self.split}|segment={self.segment_index}"
+        if found:
+            return found
+    return ()
 
 
-@dataclass(frozen=True)
-class XRFV2RawRecord:
-    volunteer_id: int
-    scene_id: int
-    action_group_id: int
-    wifi_relative_path: str
-    file_name: str
+def _resolve_local_csv_meta(
+    dataset_path: Path,
+    raw_root: Path,
+) -> dict[str, dict[str, int]]:
+    meta_by_file: dict[str, dict[str, int]] = {}
+    for csv_path in _local_metadata_csv_files(dataset_path, raw_root):
+        with csv_path.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None or "file_name" not in reader.fieldnames:
+                continue
+            for row in reader:
+                file_name = (row.get("file_name") or "").strip()
+                if not file_name:
+                    continue
+                vol = _parse_nonnegative_int(row.get("volunteer_id"))
+                scene = _parse_nonnegative_int(row.get("scene_id"))
+                group = _parse_nonnegative_int(row.get("action_group_id"))
+                if vol is not None and scene is not None and group is not None:
+                    entry = {
+                        "volunteer_id": vol,
+                        "scene_id": scene,
+                        "action_group_id": group,
+                    }
+                    existing = meta_by_file.get(file_name)
+                    if existing is not None and existing != entry:
+                        raise ValueError(
+                            f"{csv_path}: conflicting local CSV metadata for {file_name!r}: "
+                            f"{existing!r} vs {entry!r}"
+                        )
+                    meta_by_file[file_name] = entry
+    return meta_by_file
 
 
-def _parse_segment(item: Any) -> tuple[int, int, int]:
-    if isinstance(item, dict):
-        if "segment" in item and "label" in item:
-            start, end = item["segment"]
-            return int(start), int(end), int(item["label"])
-        if {"start", "end", "label"}.issubset(item):
-            return int(item["start"]), int(item["end"]), int(item["label"])
-    if isinstance(item, (list, tuple)) and len(item) >= 3:
-        return int(item[0]), int(item[1]), int(item[-1])
-    raise ValueError(f"Unsupported XRF V2 segment annotation format: {item!r}")
+@lru_cache(maxsize=4)
+def _cached_packaged_file_metadata(
+    resolved_path: str,
+    content_sha256: str,
+) -> dict[str, dict[str, int]]:
+    del content_sha256
+    meta_by_source_file: dict[str, dict[str, int]] = {}
+    for row in pq.read_table(resolved_path).to_pylist():
+        source_file = str(row.get("source_file") or "").strip()
+        if not source_file or source_file in meta_by_source_file:
+            continue
+        vol = row.get("volunteer_id")
+        scene = row.get("scene_id")
+        group = row.get("action_group_id")
+        if (
+            isinstance(vol, Integral)
+            and not isinstance(vol, bool)
+            and isinstance(scene, Integral)
+            and not isinstance(scene, bool)
+            and isinstance(group, Integral)
+            and not isinstance(group, bool)
+        ):
+            meta_by_source_file[source_file] = {
+                "volunteer_id": int(vol),
+                "scene_id": int(scene),
+                "action_group_id": int(group),
+            }
+    return meta_by_source_file
+
+
+def _packaged_file_metadata() -> dict[str, dict[str, int]]:
+    """Index official file-level (volunteer_id, scene_id, action_group_id) from wifi.parquet."""
+    if not _PACKAGED_WIFI_PARQUET.is_file():
+        return {}
+    resolved = _PACKAGED_WIFI_PARQUET.resolve()
+    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return _cached_packaged_file_metadata(str(resolved), digest)
 
 
 def _parse_raw_segment_row(row: Any) -> tuple[int, int, int, int]:
-    values = list(int(value) for value in row)
+    values = [int(value) for value in row]
     if len(values) < 4:
         raise ValueError(f"Unsupported XRF V2 raw label row: {row!r}")
     return values[0], values[1], values[2], values[3]
 
 
-def _load_info_file(path: Path | None) -> dict[str, Any]:
-    if path is None or not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _resolve_xrfv2_label_mapping(
-    info: dict[str, Any],
-) -> tuple[dict[int, int] | None, dict[int, str]]:
-    raw_mapping = info.get("segment_info", {}).get("new_mapping")
-    new_mapping = (
-        {int(key): int(value) for key, value in raw_mapping.items()}
-        if isinstance(raw_mapping, dict)
-        else dict(XRFV2_DEFAULT_NEW_MAPPING)
-    )
-    id_to_action_raw = info.get("segment_info", {}).get("id2action")
-    if isinstance(id_to_action_raw, dict):
-        id_to_action = {int(key): str(value) for key, value in id_to_action_raw.items()}
-    else:
-        id_to_action = dict(XRFV2_DEFAULT_ID_TO_ACTION)
-    return new_mapping, id_to_action
-
-
-def _resolve_xrfv2_raw_root(dataset_path: Path) -> Path | None:
-    candidates = [dataset_path / "WWADL_open", dataset_path]
-    for candidate in candidates:
-        if (candidate / "file_records.csv").exists() and (candidate / "wifi").is_dir():
-            return candidate
-    return None
-
-
-def _load_raw_split_file_names(
-    raw_root: Path,
-    split: str,
-) -> tuple[Path | None, set[str]]:
-    candidate = raw_root / f"{split}.csv"
-    if not candidate.exists():
-        return None, set()
-    with candidate.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        names: set[str] = set()
-        for row in reader:
-            file_name = (row.get("file_name") or "").strip()
-            if file_name:
-                names.add(file_name)
-    return candidate, names
-
-
-def _load_raw_records(file_records_path: Path) -> list[XRFV2RawRecord]:
-    with file_records_path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        records: list[XRFV2RawRecord] = []
-        for row in reader:
-            wifi_relative_path = (row.get("wifi_path") or "").strip()
-            file_name = (row.get("file_name") or "").strip()
-            if not wifi_relative_path or not file_name:
-                continue
-            records.append(
-                XRFV2RawRecord(
-                    volunteer_id=int(row.get("volunteer_id", 0)),
-                    scene_id=int(row.get("scene_id", 0)),
-                    action_group_id=int(row.get("action_group_id", 0)),
-                    wifi_relative_path=wifi_relative_path,
-                    file_name=file_name,
-                )
-            )
-    return records
-
-
-def _select_raw_records_for_split(
-    records: list[XRFV2RawRecord],
+def _make_sample_id(
     *,
-    raw_root: Path,
-    split: str,
-) -> list[XRFV2RawRecord]:
-    split_file, named_files = _load_raw_split_file_names(raw_root, split)
-    if split_file is None:
-        raise ValueError(
-            "XRFV2 raw layout requires an explicit split CSV owned by the raw layout. "
-            f"Missing: {raw_root / f'{split}.csv'}"
-        )
-    if not named_files:
-        raise ValueError(
-            f"XRFV2 raw split file {split_file} does not contain any file_name entries."
-        )
-    selected = [record for record in records if record.file_name in named_files]
-    if not selected:
-        raise ValueError(
-            "XRFV2 raw split file did not match any file_records.csv entries. "
-            f"split={split!r}, split_file={split_file}"
-        )
-    return selected
-
-
-def _processed_layout_available(dataset_path: Path, split: str) -> bool:
-    return (
-        (dataset_path / f"{split}_data.h5").exists()
-        and (dataset_path / f"{split}_label.json").exists()
-        and (dataset_path / "info.json").exists()
+    source_file: str,
+    volunteer_id: int | None,
+    scene_id: int | None,
+    segment_index: int,
+    start: int,
+    end: int,
+    mapped_action_id: int,
+) -> str:
+    parts = [f"file={source_file}"]
+    if volunteer_id is not None:
+        parts.append(f"volunteer={volunteer_id}")
+    if scene_id is not None:
+        parts.append(f"scene={scene_id}")
+    parts.extend(
+        [
+            f"segment={segment_index}",
+            f"start={start}",
+            f"end={end}",
+            f"label={mapped_action_id}",
+        ]
     )
+    return "|".join(parts)
 
 
-def _resolve_variant_config(variant_key: str) -> dict[str, Any]:
-    return dict(_xrfv2_variant_payload(variant_key))
+class XRFV2Dataset(Dataset[tuple[RadioTensor, int]]):
+    """Enumerate official XRF V2 Wi-Fi CSI amplitude segments with fixed 30-class labels."""
 
-
-def _augment_xrfv2_sample_metadata(
-    signal: RadioTensor,
-    sample: XRFV2ClipSample,
-    *,
-    variant_name: str,
-    variant_key: str,
-) -> RadioTensor:
-    metadata = signal.metadata.copy()
-    metadata.extra.update(
-        {
-            "dataset": XRFV2_DATASET_ID,
-            "sample_id": sample.sample_id(),
-            "split": sample.split,
-            "base_index": sample.base_index,
-            "segment_index": sample.segment_index,
-            "segment_start": sample.start,
-            "segment_end": sample.end,
-            "action_id": sample.action_id,
-            "mapped_action_id": sample.mapped_action_id,
-            "source_file": sample.source_file,
-            "volunteer_id": sample.volunteer_id,
-            "scene_id": sample.scene_id,
-            "variant": variant_name,
-            "variant_key": variant_key,
-        }
-    )
-    return signal.with_metadata(metadata)
-
-
-class _XRFV2WiFiDataset(Dataset[tuple[RadioTensor, int]]):
     def __init__(
         self,
-        dataset_path: str | Path | None = None,
+        root: str | Path,
         *,
-        variant: str,
-        split: str = "train",
+        variant: str = "full",
+        representation: str = "csi_amp",
+        task: str = "activity30",
     ) -> None:
-        if split not in {"train", "test"}:
-            raise ValueError("split must be 'train' or 'test'")
-        self.dataset_path = resolve_dataset_root(XRFV2_DATASET_ID, override=dataset_path)
-        self.split = split
-        self.layout = (
-            "processed" if _processed_layout_available(self.dataset_path, split) else "raw"
+        card = get_dataset_card(DATASET_ID)
+        if card is None:
+            raise RuntimeError("XRF V2 card is unavailable")
+        resolve_sources(
+            card,
+            variant=variant,
+            modality="wifi",
+            representation=representation,
         )
-        resolved_variant = str(variant).strip()
-        if not resolved_variant:
-            raise ValueError("XRFV2 WiFi dataset requires an explicit canonical variant binding id.")
-        variant_payload = _resolve_variant_config(resolved_variant)
-        self.variant = resolved_variant
-        self.variant_name = str(variant_payload.get("variant", resolved_variant))
-        self.variant_key = str(variant_payload.get("variant_key", resolved_variant))
-        self.reader = io_readers.load(
-            _require_string(
-                _SIGNAL_PROFILE,
-                "reader_id",
-                owner="XRFV2 schema.yaml signal_profile",
+
+        self.root = Path(root)
+        self.variant = variant
+        self.representation = representation
+        self.task = task
+
+        binding = get_dataset_binding_payload(
+            DATASET_ID,
+            binding_kind="task",
+            binding_id=task,
+        )
+        names = list(task_vocabulary_labels(binding, owner=f"XRF V2 task '{task}'"))
+        self.label_mapping: dict[str, int] = {name: idx for idx, name in enumerate(names)}
+        full_binding = (
+            binding
+            if task == "activity30"
+            else get_dataset_binding_payload(
+                DATASET_ID,
+                binding_kind="task",
+                binding_id="activity30",
             )
         )
-        self.data_path: Path | None = None
-        self.label_path: Path | None = None
-        self.info_path: Path | None = None
-        self.raw_root: Path | None = None
-        self.info: dict[str, Any] = {}
-        self.samples: list[XRFV2ClipSample] = []
-        if self.layout == "processed":
-            self._init_processed_layout()
-        else:
-            self._init_raw_layout()
-        if not self.samples:
-            raise ValueError("No XRF V2 WiFi segments matched the requested split")
+        self._class_id_to_name: tuple[str, ...] = task_vocabulary_labels(
+            full_binding, owner="XRF V2 task 'activity30'"
+        )
+        if len(self._class_id_to_name) != 30:
+            raise ValueError(
+                "XRF V2 activity30 vocabulary must define 30 "
+                f"labels; got {len(self._class_id_to_name)}"
+            )
+        self._action_mapping = _official_action_mapping()
 
-        unique_action_ids = sorted({sample.mapped_action_id for sample in self.samples})
-        self.class_id_to_contiguous = {
-            action_id: idx for idx, action_id in enumerate(unique_action_ids)
-        }
-        self.label_mapping = {
-            self.id_to_action.get(action_id, f"action_{action_id}"): contiguous
-            for action_id, contiguous in self.class_id_to_contiguous.items()
-        }
-        self._dataset_metadata = DatasetMetadata(
-            name=_xrfv2_card().display_name,
-            sample_count=len(self.samples),
-            gestures=sorted(self.label_mapping),
-            device_type=_require_string(
-                _SIGNAL_PROFILE,
-                "device_type",
-                owner="XRFV2 schema.yaml signal_profile",
-            ),
-            center_freq=XRFV2_WIFI_CENTER_FREQ,
-            bandwidth=XRFV2_WIFI_BANDWIDTH,
+        self.raw_root = _resolve_raw_root(self.root)
+        csv_meta = _resolve_local_csv_meta(self.root, self.raw_root)
+
+        self.rows: list[dict[str, object]] = []
+        self._index_recordings(csv_meta=csv_meta)
+
+        if not self.rows:
+            raise FileNotFoundError(
+                f"No XRF V2 Wi-Fi segments found under {self.raw_root / 'wifi'}"
+            )
+
+        self._dataset_metadata = builtin_dataset_metadata(
+            DATASET_ID,
+            modalities=("wifi",),
+            name=card.display_name,
+            sample_count=len(self.rows),
+            gestures=list(self.label_mapping),
+            device_type="Wi-Fi",
+            center_freq=None,
+            bandwidth=None,
             extra={
-                "split": split,
-                "layout": self.layout,
-                "modality": "wifi",
-                "variant": self.variant_name,
-                "variant_key": self.variant_key,
+                "layout": "raw_wwadl_open",
+                "variant": variant,
+                "task": task,
+                "representation": representation,
+                "observed_actions": sorted({str(row["action_name"]) for row in self.rows}),
             },
         )
 
-    def _init_processed_layout(self) -> None:
-        self.data_path = self.dataset_path / f"{self.split}_data.h5"
-        self.label_path = self.dataset_path / f"{self.split}_label.json"
-        self.info_path = self.dataset_path / "info.json"
+    def _index_recordings(
+        self,
+        *,
+        csv_meta: dict[str, dict[str, int]],
+    ) -> None:
+        catalog = self.raw_root / "file_records.csv"
+        required = {"wifi_path", "file_name", "volunteer_id", "scene_id", "action_group_id"}
+        seen_files: set[str] = set()
+        entries: list[tuple[Path, str, str, int | None, int | None, int | None]] = []
 
-        self.info = _load_info_file(self.info_path)
-        label_payload = json.loads(self.label_path.read_text(encoding="utf-8"))
-        wifi_labels = label_payload.get("wifi")
-        if not isinstance(wifi_labels, dict):
-            raise ValueError(f"Expected 'wifi' labels in {self.label_path}")
-
-        self.new_mapping, self.id_to_action = _resolve_xrfv2_label_mapping(self.info)
-        for raw_index, segments in sorted(wifi_labels.items(), key=lambda item: int(item[0])):
-            if not isinstance(segments, list):
-                continue
-            for segment_index, segment in enumerate(segments):
-                start, end, action_id = _parse_segment(segment)
-                if end <= start:
-                    continue
-                mapped_action_id = self.new_mapping.get(action_id, action_id)
-                self.samples.append(
-                    XRFV2ClipSample(
-                        split=self.split,
-                        base_index=int(raw_index),
-                        segment_index=segment_index,
-                        start=start,
-                        end=end,
-                        action_id=action_id,
-                        mapped_action_id=mapped_action_id,
+        packaged_meta = _packaged_file_metadata()
+        if catalog.is_file():
+            with catalog.open(newline="", encoding="utf-8-sig") as stream:
+                reader = csv.DictReader(stream)
+                if reader.fieldnames is None or not required.issubset(reader.fieldnames):
+                    raise ValueError(f"{catalog} requires fields {sorted(required)}")
+                if len(reader.fieldnames) != len(set(reader.fieldnames)):
+                    raise ValueError(f"Duplicate columns in {catalog}")
+                records = list(reader)
+            for row_index, row in enumerate(records, start=2):
+                owner = f"{catalog}:{row_index}"
+                if None in row or any(
+                    not isinstance(row.get(key), str) or not row[key].strip() for key in required
+                ):
+                    raise ValueError(f"{owner}: missing or malformed catalog fields")
+                identities: dict[str, int] = {}
+                for key in ("volunteer_id", "scene_id", "action_group_id"):
+                    parsed_int = _parse_nonnegative_int(row[key])
+                    if parsed_int is None:
+                        raise ValueError(f"{owner}: {key} must be a nonnegative integer")
+                    identities[key] = parsed_int
+                relative = Path(row["wifi_path"].strip())
+                if (
+                    relative.is_absolute()
+                    or ".." in relative.parts
+                    or not relative.parts
+                    or relative.parts[0] != "wifi"
+                ):
+                    raise ValueError(
+                        f"{owner}: wifi_path must explicitly reference wifi/ below this root"
+                    )
+                file_name = row["file_name"].strip()
+                if Path(file_name).name != file_name or relative.name != file_name:
+                    raise ValueError(f"{owner}: file_name must match wifi_path basename")
+                path = self.raw_root / relative
+                if not path.resolve().is_relative_to((self.raw_root / "wifi").resolve()):
+                    raise ValueError(f"{owner}: wifi_path escapes wifi directory")
+                resolved_key = str(path.resolve())
+                if resolved_key in seen_files:
+                    raise ValueError(f"{owner}: duplicate wifi_path")
+                seen_files.add(resolved_key)
+                relative_posix = relative.as_posix()
+                official_meta = packaged_meta.get(relative_posix)
+                if official_meta is not None and (
+                    identities["volunteer_id"],
+                    identities["scene_id"],
+                ) != (
+                    official_meta["volunteer_id"],
+                    official_meta["scene_id"],
+                ):
+                    raise ValueError(
+                        f"{owner}: local identity metadata for official XRF V2 recording "
+                        f"{relative_posix!r} conflicts with packaged official metadata: "
+                        f"expected {(official_meta['volunteer_id'], official_meta['scene_id'])!r}, "
+                        f"got {(identities['volunteer_id'], identities['scene_id'])!r}"
+                    )
+                local_csv_entry = csv_meta.get(file_name)
+                if local_csv_entry is not None and local_csv_entry != identities:
+                    raise ValueError(
+                        f"{owner}: local train/test CSV metadata for {file_name!r} conflicts with "
+                        f"file_records.csv: {local_csv_entry!r} vs {identities!r}"
+                    )
+                entries.append(
+                    (
+                        path,
+                        relative_posix,
+                        file_name,
+                        identities["volunteer_id"],
+                        identities["scene_id"],
+                        identities["action_group_id"],
+                    )
+                )
+            if not entries:
+                raise ValueError(f"{catalog}: empty raw catalog")
+        else:
+            wifi_files = sorted((self.raw_root / "wifi").glob("*.h5"))
+            if not wifi_files:
+                raise FileNotFoundError(
+                    f"No Wi-Fi HDF5 recordings found under {self.raw_root / 'wifi'}"
+                )
+            for path in wifi_files:
+                relative_name = path.relative_to(self.raw_root).as_posix()
+                official_meta = packaged_meta.get(relative_name)
+                local_meta = csv_meta.get(path.name)
+                if official_meta is not None and local_meta is not None:
+                    if (
+                        local_meta["volunteer_id"],
+                        local_meta["scene_id"],
+                    ) != (
+                        official_meta["volunteer_id"],
+                        official_meta["scene_id"],
+                    ):
+                        raise ValueError(
+                            f"Local CSV identity metadata for official XRF V2 recording "
+                            f"{relative_name!r} conflicts with packaged official metadata: "
+                            f"expected "
+                            f"{(official_meta['volunteer_id'], official_meta['scene_id'])!r}, "
+                            f"got {(local_meta['volunteer_id'], local_meta['scene_id'])!r}"
+                        )
+                    meta: dict[str, int] | None = {
+                        **official_meta,
+                        "action_group_id": local_meta["action_group_id"],
+                    }
+                else:
+                    meta = official_meta if official_meta is not None else local_meta
+                entries.append(
+                    (
+                        path,
+                        relative_name,
+                        path.name,
+                        meta["volunteer_id"] if meta is not None else None,
+                        meta["scene_id"] if meta is not None else None,
+                        meta["action_group_id"] if meta is not None else None,
                     )
                 )
 
-    def _init_raw_layout(self) -> None:
-        raw_root = _resolve_xrfv2_raw_root(self.dataset_path)
-        if raw_root is None:
-            raise FileNotFoundError(
-                "XRF V2 data not found. Expected either processed "
-                f"{self.dataset_path / f'{self.split}_data.h5'} or raw "
-                f"{self.dataset_path / 'WWADL_open' / 'file_records.csv'}."
-            )
-
-        self.raw_root = raw_root
-        info_candidates = [self.dataset_path / "info.json", raw_root / "info.json"]
-        self.info_path = next((path for path in info_candidates if path.exists()), None)
-        self.info = _load_info_file(self.info_path)
-        self.new_mapping, self.id_to_action = _resolve_xrfv2_label_mapping(self.info)
-
-        records = _load_raw_records(raw_root / "file_records.csv")
-        records = _select_raw_records_for_split(
-            records,
-            raw_root=raw_root,
-            split=self.split,
-        )
-
-        for record in records:
-            wifi_path = raw_root / record.wifi_relative_path
-            with h5py.File(wifi_path, "r") as handle:
-                if "label" not in handle:
-                    raise ValueError(f"Expected 'label' dataset in {wifi_path}")
-                labels = handle["label"][:]
-            for row in labels:
-                segment_index, action_id, start, end = _parse_raw_segment_row(row)
-                if end <= start:
-                    continue
-                mapped_action_id = self.new_mapping.get(action_id, action_id)
-                self.samples.append(
-                    XRFV2ClipSample(
-                        split=self.split,
+        for path, source_file, _file_name, volunteer_id, scene_id, action_group_id in entries:
+            with h5py.File(str(path), "r") as handle:
+                amplitude = handle.get("amp")
+                if not isinstance(amplitude, h5py.Dataset):
+                    raise ValueError(f"{path}: required HDF5 Dataset 'amp' missing")
+                label_data = handle.get("label")
+                if not isinstance(label_data, h5py.Dataset):
+                    raise ValueError(f"{path}: required HDF5 Dataset 'label' missing")
+                if amplitude.ndim < 1:
+                    raise ValueError(f"{path}: amp requires a time dimension")
+                labels = label_data[:]
+                if labels.ndim != 2 or labels.shape[1] != 4 or not len(labels):
+                    raise ValueError(f"{path}: label must be a nonempty (N, 4) array")
+                segment_ids: set[int] = set()
+                for raw_row in labels:
+                    if any(
+                        not isinstance(value, (Integral, Real))
+                        or isinstance(value, bool)
+                        or not float(value).is_integer()
+                        for value in raw_row
+                    ):
+                        raise ValueError(f"{path}: label entries must be finite integer values")
+                    segment_index, action_id, start, end = _parse_raw_segment_row(raw_row)
+                    if (
+                        segment_index < 0
+                        or action_id < 0
+                        or start < 0
+                        or end <= start
+                        or end > amplitude.shape[0]
+                    ):
+                        raise ValueError(f"{path}: invalid label segment {raw_row!r}")
+                    if segment_index in segment_ids:
+                        raise ValueError(f"{path}: duplicate segment_index {segment_index}")
+                    segment_ids.add(segment_index)
+                    if action_id not in self._action_mapping:
+                        raise ValueError(
+                            f"{path}: unsupported XRF V2 raw action_id {action_id}; "
+                            "expected an official class in 0..33"
+                        )
+                    mapped_action_id = self._action_mapping[action_id]
+                    action_name = self._class_id_to_name[mapped_action_id]
+                    if action_name not in self.label_mapping:
+                        continue
+                    label = self.label_mapping[action_name]
+                    sample_id = _make_sample_id(
+                        source_file=source_file,
+                        volunteer_id=volunteer_id,
+                        scene_id=scene_id,
                         segment_index=segment_index,
                         start=start,
                         end=end,
-                        action_id=action_id,
                         mapped_action_id=mapped_action_id,
-                        source_file=record.wifi_relative_path,
-                        volunteer_id=record.volunteer_id,
-                        scene_id=record.scene_id,
                     )
-                )
+                    self.rows.append(
+                        {
+                            "sample_id": sample_id,
+                            "source_file": source_file,
+                            "scene_id": scene_id,
+                            "volunteer_id": volunteer_id,
+                            "segment_index": segment_index,
+                            "start": start,
+                            "end": end,
+                            "action_id": action_id,
+                            "action_group_id": action_group_id,
+                            "action_name": action_name,
+                            "label": label,
+                        }
+                    )
 
     def __len__(self) -> int:
-        return len(self.samples)
+        return len(self.rows)
 
-    def materialize_sample(self, sample: XRFV2ClipSample) -> tuple[RadioTensor, int]:
-        if sample.base_index is not None:
-            if self.data_path is None:
-                raise ValueError("Processed XRF V2 layout is not initialized")
-            signal = self.reader.read(
-                self.data_path,
-                dataset_key="wifi",
-                base_index=sample.base_index,
-                start=sample.start,
-                end=sample.end,
-            )
-        else:
-            if self.raw_root is None or sample.source_file is None:
-                raise ValueError("Raw XRF V2 layout is not initialized")
-            signal = self.reader.read(
-                self.raw_root / sample.source_file,
-                dataset_key="amp",
-                start=sample.start,
-                end=sample.end,
-            )
-        signal = _augment_xrfv2_sample_metadata(
-            signal,
-            sample,
-            variant_name=self.variant_name,
-            variant_key=self.variant_key,
+    def __getitem__(self, index: int) -> tuple[RadioTensor, int]:
+        row = self.rows[index]
+        signal = read_xrfv2_wifi_clip(
+            self.raw_root / str(row["source_file"]),
+            dataset_key="amp",
+            start=metadata_int(row["start"]),
+            end=metadata_int(row["end"]),
         )
-        label = self.class_id_to_contiguous[sample.mapped_action_id]
-        return signal, label
-
-    def __getitem__(self, idx: int) -> tuple[RadioTensor, int]:
-        sample = self.samples[idx]
-        return self.materialize_sample(sample)
-
-    def get_labels(self) -> list[int]:
-        return [self.class_id_to_contiguous[sample.mapped_action_id] for sample in self.samples]
-
-    def get_label_mapping(self) -> dict[str, int]:
-        return self.label_mapping.copy()
-
-    def get_sample(self, idx: int) -> XRFV2ClipSample:
-        return self.samples[idx]
-
-    def get_sample_id(self, idx: int) -> str:
-        return self.samples[idx].sample_id()
-
-    def get_group_id(self, idx: int) -> str:
-        return self.samples[idx].group_id()
+        mapped_action_id = self._action_mapping[metadata_int(row["action_id"])]
+        metadata = signal.metadata.copy()
+        metadata.extra.update(
+            {
+                "dataset": DATASET_ID,
+                "sample_id": row["sample_id"],
+                "segment_index": row["segment_index"],
+                "segment_start": row["start"],
+                "segment_end": row["end"],
+                "action_id": row["action_id"],
+                "mapped_action_id": mapped_action_id,
+                "action_name": row["action_name"],
+                "source_file": row["source_file"],
+                "volunteer_id": row["volunteer_id"],
+                "subject_id": row["volunteer_id"],
+                "scene_id": row["scene_id"],
+                "action_group_id": row["action_group_id"],
+                "variant": self.variant,
+                "representation": self.representation,
+                "task": self.task,
+            }
+        )
+        return signal.with_metadata(metadata), metadata_int(row["label"])
 
     def metadata_rows(self) -> list[dict[str, object]]:
-        return [
-            {
-                "sample_index": int(index),
-                "sample_id": sample.sample_id(),
-                "sample_group_id": sample.group_id(),
-                "split": str(sample.split),
-                "segment_index": int(sample.segment_index),
-                "start": int(sample.start),
-                "end": int(sample.end),
-                "action_id": int(sample.action_id),
-                "mapped_action_id": int(sample.mapped_action_id),
-                "label": int(self.class_id_to_contiguous[sample.mapped_action_id]),
-                "volunteer_id": sample.volunteer_id,
-                "scene_id": sample.scene_id,
-                "source_file": sample.source_file,
-            }
-            for index, sample in enumerate(self.samples)
-        ]
+        return [dict(row) for row in self.rows]
 
-    def sample_describe_tree(self):
-        sample, _ = self[0]
-        return sample.describe_tree().with_name("sample")
+    def get_labels(self) -> list[int]:
+        return [metadata_int(row["label"]) for row in self.rows]
+
+    def get_label_mapping(self) -> dict[str, int]:
+        return dict(self.label_mapping)
+
+    def get_sample_id(self, index: int) -> str:
+        return str(self.rows[index]["sample_id"])
+
+    def get_group_id(self, index: int) -> str:
+        return f"file={self.rows[index]['source_file']}"
+
+    def sample_describe_tree(self) -> dict[str, object]:
+        """Return metadata-only sample schema without reading HDF5 payloads."""
+        return {
+            "kind": "dataset_sample_schema",
+            "name": "sample",
+            "fields": {
+                "representation": self.representation,
+                "modality": "wifi",
+                "axes": ["time", "subc", "tx", "rx"],
+                "shape": ["variable", 30, 3, 3],
+                "reader_id": "xrfv2/h5",
+            },
+        }
 
     @property
     def dataset_metadata(self) -> DatasetMetadata:
         return self._dataset_metadata
 
-    @property
-    def dataset_card(self) -> DatasetCard:
-        return _xrfv2_card()
-
-
-class XRFV2Dataset(Dataset[tuple[RadioTensor, int]]):
-    def __init__(
-        self,
-        dataset_path: str | Path | None = None,
-        *,
-        modality: str | None = None,
-        variant: str,
-        split: str = "train",
-    ) -> None:
-        requested_modality = None if modality in {None, ""} else str(modality).strip().lower()
-        resolved_variant = str(variant).strip()
-        if not resolved_variant:
-            raise ValueError("XRFV2Dataset requires an explicit canonical variant binding id.")
-        variant_config = _resolve_variant_config(resolved_variant)
-        resolved_modality = str(variant_config.get("modality", "")).strip().lower()
-        if resolved_modality != "wifi":
-            raise ValueError("XRFV2Dataset currently supports only modality='wifi'")
-        if requested_modality not in {None, "wifi"}:
-            raise ValueError("XRFV2Dataset currently supports only modality='wifi'")
-        self.modality = resolved_modality
-        self.variant = resolved_variant
-        self.variant_key = str(variant_config.get("variant_key", resolved_variant))
-        self._dataset = _XRFV2WiFiDataset(
-            dataset_path,
-            variant=resolved_variant,
-            split=split,
-        )
-
-    def __len__(self) -> int:
-        return len(self._dataset)
-
-    def __getitem__(self, idx: int) -> tuple[RadioTensor, int]:
-        return self._dataset[idx]
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._dataset, name)
-
-
-def open_xrfv2_dataset(
-    dataset_path: str | Path | None = None,
-    *,
-    modality: str | None = None,
-    variant: str,
-    split: str = "train",
-) -> XRFV2Dataset:
-    return XRFV2Dataset(
-        dataset_path,
-        modality=modality,
-        variant=variant,
-        split=split,
-    )
-
 
 __all__ = [
+    "DATASET_ID",
     "XRFV2Dataset",
-    "XRFV2_WIFI_BANDWIDTH",
-    "XRFV2_WIFI_CENTER_FREQ",
-    "open_xrfv2_dataset",
+    "_canonicalize_wifi_clip",
+    "read_xrfv2_wifi_clip",
+    "validate_xrfv2_h5",
 ]

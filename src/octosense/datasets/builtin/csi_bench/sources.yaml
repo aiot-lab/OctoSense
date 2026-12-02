@@ -1,0 +1,8 @@
+schema_version: 1
+dataset_id: csi_bench
+sources:
+  csi_bench_kaggle:
+    kind: kaggle
+    url: https://www.kaggle.com/datasets/guozhenjennzhu/csi-bench
+    filename: csi-bench.zip
+    size: 79258851301

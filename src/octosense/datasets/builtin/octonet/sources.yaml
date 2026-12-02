@@ -1,0 +1,43 @@
+schema_version: 1
+dataset_id: octonet
+sources:
+  tutorial_fmcw:
+    kind: huggingface_files
+    url: https://huggingface.co/datasets/hku-aiot/OctoNet/resolve/4f2d253596bd06274575b481021cba4007759922
+    filename: sources/tutorial_manifest.json
+    size: 136994302
+    repository: hku-aiot/OctoNet
+    revision: 4f2d253596bd06274575b481021cba4007759922
+    sensor: fmcw
+  full_fmcw:
+    kind: huggingface_files
+    url: https://huggingface.co/datasets/hku-aiot/OctoNet/resolve/4f2d253596bd06274575b481021cba4007759922
+    filename: sources/full_manifest.json.gz
+    size: 5925228419
+    repository: hku-aiot/OctoNet
+    revision: 4f2d253596bd06274575b481021cba4007759922
+    sensor: fmcw
+  full_vayyar:
+    kind: huggingface_files
+    url: https://huggingface.co/datasets/hku-aiot/OctoNet/resolve/4f2d253596bd06274575b481021cba4007759922
+    filename: sources/full_manifest.json.gz
+    size: 179388238200
+    repository: hku-aiot/OctoNet
+    revision: 4f2d253596bd06274575b481021cba4007759922
+    sensor: vayyar
+  full_wifi:
+    kind: huggingface_files
+    url: https://huggingface.co/datasets/hku-aiot/OctoNet/resolve/4f2d253596bd06274575b481021cba4007759922
+    filename: sources/full_manifest.json.gz
+    size: 101848775231
+    repository: hku-aiot/OctoNet
+    revision: 4f2d253596bd06274575b481021cba4007759922
+    sensor: wifi
+  full_uwb:
+    kind: huggingface_files
+    url: https://huggingface.co/datasets/hku-aiot/OctoNet/resolve/4f2d253596bd06274575b481021cba4007759922
+    filename: sources/full_manifest.json.gz
+    size: 20766124493
+    repository: hku-aiot/OctoNet
+    revision: 4f2d253596bd06274575b481021cba4007759922
+    sensor: uwb

@@ -1,0 +1,149 @@
+{
+  "entries": [
+    {
+      "paths": [
+        "BVP/20181115-VS/6-link/user1/user1-6-7-3-5-1-1e-07-100-20-100000-L0.mat",
+        "BVP/20181115-VS/user1/user1-6-7-3-5-1-1e-07-100-20-100000-L0.mat"
+      ],
+      "upstream_observation_count": 0,
+      "upstream_shape": [
+        20,
+        20,
+        0
+      ],
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+      "index_sha256": "bfd422ab6014507858cdd3b14d7e264c396e34a6f6b099a31ae983384c3a3e34",
+      "index_hash_kind": "decompressed_publisher_archive_inventory_JSON; not raw central-directory bytes",
+      "archive_member": "BVP/20181115-VS/6-link/user1/user1-6-7-3-5-1-1e-07-100-20-100000-L0.mat",
+      "archive_crc32": 4036475524,
+      "container_size_bytes": 193,
+      "payload_sha256": "a22061045d28b1ce9a2fcc1fbd2eda78bbcffbae96da8b0bec6ed22fb1ae1b9e",
+      "evidence_kind": "independently_extracted_archive_member_MAT_header_and_payload",
+      "observed_on": "2026-11-23",
+      "archive_sha256": "a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3",
+      "publisher_range_evidence": {
+        "member": "BVP/20181115-VS/6-link/user1/user1-6-7-3-5-1-1e-07-100-20-100000-L0.mat",
+        "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+        "range_start": 133751064,
+        "range_end": 133751343,
+        "range_bytes": 280,
+        "content_range": "bytes 133751064-133751343/402902758",
+        "http_status": 206,
+        "publisher_range_sha256": "689cc3b59ef11af69c0a2885a3de51b3671beb8cf31b345a9a39d408561cdb29",
+        "local_archive_range_sha256": "689cc3b59ef11af69c0a2885a3de51b3671beb8cf31b345a9a39d408561cdb29",
+        "exact_byte_match": true,
+        "member_uncompressed_size": 193,
+        "member_crc32": 4036475524,
+        "member_uncompressed_sha256": "a22061045d28b1ce9a2fcc1fbd2eda78bbcffbae96da8b0bec6ed22fb1ae1b9e"
+      }
+    },
+    {
+      "paths": [
+        "BVP/20181130-VS/user15/user15-3-5-1-2-1-1e-07-100-20-100000-L0.mat"
+      ],
+      "upstream_observation_count": 0,
+      "upstream_shape": [
+        20,
+        20,
+        0
+      ],
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+      "index_sha256": "bfd422ab6014507858cdd3b14d7e264c396e34a6f6b099a31ae983384c3a3e34",
+      "index_hash_kind": "decompressed_publisher_archive_inventory_JSON; not raw central-directory bytes",
+      "archive_member": "BVP/20181130-VS/user15/user15-3-5-1-2-1-1e-07-100-20-100000-L0.mat",
+      "archive_crc32": 46150566,
+      "container_size_bytes": 193,
+      "payload_sha256": "e34b9b8ae1083c19f4538deded7421bf33bccd9b1bf06b18b1d3e2f1e384b39d",
+      "evidence_kind": "independently_extracted_archive_member_MAT_header_and_payload",
+      "observed_on": "2026-11-23",
+      "archive_sha256": "a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3",
+      "publisher_range_evidence": {
+        "member": "BVP/20181130-VS/user15/user15-3-5-1-2-1-1e-07-100-20-100000-L0.mat",
+        "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+        "range_start": 296119728,
+        "range_end": 296120002,
+        "range_bytes": 275,
+        "content_range": "bytes 296119728-296120002/402902758",
+        "http_status": 206,
+        "publisher_range_sha256": "6fec974bfe9ff0f772a97b5641482a88835b0a3df5430e19be2e3447df0c52ed",
+        "local_archive_range_sha256": "6fec974bfe9ff0f772a97b5641482a88835b0a3df5430e19be2e3447df0c52ed",
+        "exact_byte_match": true,
+        "member_uncompressed_size": 193,
+        "member_crc32": 46150566,
+        "member_uncompressed_sha256": "e34b9b8ae1083c19f4538deded7421bf33bccd9b1bf06b18b1d3e2f1e384b39d"
+      }
+    },
+    {
+      "paths": [
+        "BVP/20181130-VS/user16/user16-7-1-1-2-1-1e-07-100-20-100000-L0.mat"
+      ],
+      "upstream_observation_count": 0,
+      "upstream_shape": [
+        20,
+        20,
+        0
+      ],
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+      "index_sha256": "bfd422ab6014507858cdd3b14d7e264c396e34a6f6b099a31ae983384c3a3e34",
+      "index_hash_kind": "decompressed_publisher_archive_inventory_JSON; not raw central-directory bytes",
+      "archive_member": "BVP/20181130-VS/user16/user16-7-1-1-2-1-1e-07-100-20-100000-L0.mat",
+      "archive_crc32": 3776357177,
+      "container_size_bytes": 193,
+      "payload_sha256": "64e60c4b09c4786bf552cc23f13048a043034b2b23d7757a3924343814872191",
+      "evidence_kind": "independently_extracted_archive_member_MAT_header_and_payload",
+      "observed_on": "2026-11-23",
+      "archive_sha256": "a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3",
+      "publisher_range_evidence": {
+        "member": "BVP/20181130-VS/user16/user16-7-1-1-2-1-1e-07-100-20-100000-L0.mat",
+        "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+        "range_start": 305377666,
+        "range_end": 305377940,
+        "range_bytes": 275,
+        "content_range": "bytes 305377666-305377940/402902758",
+        "http_status": 206,
+        "publisher_range_sha256": "43470307aac5fc9e8a1a491ce86eba80d3684144c88965937872dcde7f6cf94d",
+        "local_archive_range_sha256": "43470307aac5fc9e8a1a491ce86eba80d3684144c88965937872dcde7f6cf94d",
+        "exact_byte_match": true,
+        "member_uncompressed_size": 193,
+        "member_crc32": 3776357177,
+        "member_uncompressed_sha256": "64e60c4b09c4786bf552cc23f13048a043034b2b23d7757a3924343814872191"
+      }
+    },
+    {
+      "paths": [
+        "BVP/20181130-VS/user16/user16-8-1-2-2-1-1e-07-100-20-100000-L0.mat"
+      ],
+      "upstream_observation_count": 0,
+      "upstream_shape": [
+        20,
+        20,
+        0
+      ],
+      "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+      "index_sha256": "bfd422ab6014507858cdd3b14d7e264c396e34a6f6b099a31ae983384c3a3e34",
+      "index_hash_kind": "decompressed_publisher_archive_inventory_JSON; not raw central-directory bytes",
+      "archive_member": "BVP/20181130-VS/user16/user16-8-1-2-2-1-1e-07-100-20-100000-L0.mat",
+      "archive_crc32": 1223155796,
+      "container_size_bytes": 193,
+      "payload_sha256": "b5b695d23e1786f2e3a83e957f4c969d4b1f85e6f5d290278bb4e90912e6504b",
+      "evidence_kind": "independently_extracted_archive_member_MAT_header_and_payload",
+      "observed_on": "2026-11-23",
+      "archive_sha256": "a9a0e38296e6988d3ca29b4ba3e658310f15d82ebeea9a245f8b4465505f4ba3",
+      "publisher_range_evidence": {
+        "member": "BVP/20181130-VS/user16/user16-8-1-2-2-1-1e-07-100-20-100000-L0.mat",
+        "source_url": "https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/files/?p=%2FBVP%2FBVP.zip&dl=1",
+        "range_start": 302594360,
+        "range_end": 302594634,
+        "range_bytes": 275,
+        "content_range": "bytes 302594360-302594634/402902758",
+        "http_status": 206,
+        "publisher_range_sha256": "1b7d5b8b02d985614f1fa9f0477b10030b05c633c8652a07d2a7107eb9047842",
+        "local_archive_range_sha256": "1b7d5b8b02d985614f1fa9f0477b10030b05c633c8652a07d2a7107eb9047842",
+        "exact_byte_match": true,
+        "member_uncompressed_size": 193,
+        "member_crc32": 1223155796,
+        "member_uncompressed_sha256": "b5b695d23e1786f2e3a83e957f4c969d4b1f85e6f5d290278bb4e90912e6504b"
+      }
+    }
+  ]
+}

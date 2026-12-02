@@ -1,17 +1,17 @@
-"""WiFi reader package exports."""
+"""Lazy catalog-backed wifi reader exports."""
 
-from .atheros import AtherosReader
-from .esp32 import ESP32Reader
-from .iwl5300 import IWL5300Reader
-from .iwlmvm import IWLMVMReader
-from .nexmon import NexmonReader
-from .octonet_pickle import OctonetPickleReader
+from octosense.io.readers import _load_modality_member, _modality_exports
 
-__all__ = [
-    "AtherosReader",
-    "ESP32Reader",
-    "IWL5300Reader",
-    "IWLMVMReader",
-    "NexmonReader",
-    "OctonetPickleReader",
-]
+__all__ = _modality_exports("wifi")
+
+
+def __getattr__(name: str) -> object:
+    """Load a public reader class when it is first requested."""
+    value = _load_modality_member("wifi", name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """List the catalog-backed public reader classes."""
+    return sorted(set(globals()) | set(__all__))

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from abc import ABC
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 
 class ReaderError(RuntimeError):
@@ -18,6 +18,13 @@ class ReaderError(RuntimeError):
         offset: int | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
+        """Initialize a decoding error with optional source diagnostics.
+
+        Args:
+            message (str): Human-readable failure description.
+            offset (int, optional): Source byte offset associated with the failure.
+            context (dict, optional): Diagnostic fields, copied into the exception.
+        """
         super().__init__(message)
         self.message = str(message)
         self.offset = offset
@@ -46,14 +53,16 @@ class ReaderDescriptor:
 
     @property
     def reader_id(self) -> str:
+        """Return the canonical ``modality/device_family`` identifier."""
         return f"{self.modality}/{self.device_family}"
 
     @property
     def import_path(self) -> str:
+        """Return the ``module:class`` import target for this reader."""
         return f"{self.reader_module}:{self.reader_class}"
 
 
-class CanonicalReader(ABC):
+class CanonicalReader:
     """Shared logical reader identity for canonical IO readers."""
 
     modality: str = "unknown"
@@ -62,10 +71,12 @@ class CanonicalReader(ABC):
     reader_version: str = "1.0"
 
     def __init__(self) -> None:
+        """Initialize the instance with its class-defined canonical reader ID."""
         self.reader_id = self.descriptor().reader_id
 
     @classmethod
     def descriptor(cls) -> ReaderDescriptor:
+        """Return a descriptor built from this class and its defining module."""
         return ReaderDescriptor(
             modality=str(cls.modality),
             device_family=str(cls.device_family),

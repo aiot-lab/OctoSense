@@ -77,3 +77,25 @@ fields:
     target: octo.wifi.tensor.csi
     status: exact
     description: Raw Intel 5300 CSI matrix before tensorization.
+extensions:
+  fields:
+    vendor.iwl5300.field.timestamp_low:
+      code: IWL5300_TIMESTAMP_LOW
+      preferred_name: iwl5300_timestamp_low
+      category: timing_metadata
+      unit: tick
+      status: vendor_extension
+      source_namespace: vendor.iwl5300
+      description: Raw Intel 5300 timestamp counter before conversion into canonical seconds.
+    octo.wifi.field.index:
+      code: INDEX
+      preferred_name: index
+      category: record_index
+      status: stable
+      description: Reader-specific frame or packet index exposed by the capture tool.
+    octo.wifi.field.antenna_permutation:
+      code: ANTENNA_PERMUTATION
+      preferred_name: antenna_permutation
+      category: antenna_metadata
+      status: stable
+      description: Reader-specific antenna permutation or selection encoding.

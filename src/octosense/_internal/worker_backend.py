@@ -6,9 +6,9 @@ import multiprocessing as mp
 import os
 import stat
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 import torch
 
@@ -32,7 +32,11 @@ class WorkerBackendStatus:
 
 
 def _get_sharing_strategy() -> str:
-    return cast(str, torch.multiprocessing.get_sharing_strategy())
+    strategy_provider: Callable[[], object] = torch.multiprocessing.get_sharing_strategy
+    strategy = strategy_provider()
+    if not isinstance(strategy, str):
+        raise TypeError("PyTorch sharing strategy must be a string")
+    return strategy
 
 
 def _spawn_main_is_importable() -> bool:
@@ -70,16 +74,32 @@ def _ensure_executable(path: Path) -> tuple[bool, bool, str | None]:
 
 
 def recommended_start_method() -> str:
+    """Return ``spawn`` on macOS/Windows and ``fork`` on other platforms."""
     if sys.platform == "darwin" or os.name == "nt":
         return "spawn"
     return "fork"
 
 
-def inspect_worker_backend(*, try_fix_permissions: bool = True) -> WorkerBackendStatus:
+def inspect_worker_backend(*, try_fix_permissions: bool = False) -> WorkerBackendStatus:
+    """Inspect multiprocessing prerequisites and optionally repair helper permissions.
+
+    Args:
+        try_fix_permissions (bool, optional): Permit adding executable permission
+            to the installed ``torch_shm_manager`` binary when file-system sharing
+            requires it. Default: ``False`` (read-only check); pass ``True`` to opt
+            into modifying permissions.
+
+    Returns:
+        WorkerBackendStatus: Availability, diagnostic reason, sharing strategy,
+            helper path, and whether executable permissions were repaired. Spawn
+            mode also requires an importable main module; workers are not launched.
+    """
     try:
         strategy = _get_sharing_strategy()
     except Exception as exc:  # pragma: no cover - defensive
-        return WorkerBackendStatus(False, f"failed to read torch multiprocessing sharing strategy: {exc}", None, None)
+        return WorkerBackendStatus(
+            False, f"failed to read torch multiprocessing sharing strategy: {exc}", None, None
+        )
 
     try:
         start_method = mp.get_start_method(allow_none=True)
@@ -91,7 +111,8 @@ def inspect_worker_backend(*, try_fix_permissions: bool = True) -> WorkerBackend
     if start_method == "spawn" and not _spawn_main_is_importable():
         return WorkerBackendStatus(
             False,
-            "spawn multiprocessing requires an importable __main__ module; use a python file entrypoint or set num_workers=0",
+            "spawn multiprocessing requires an importable __main__ module; "
+            "use a python file entrypoint or set num_workers=0",
             strategy,
             None,
         )
@@ -105,7 +126,8 @@ def inspect_worker_backend(*, try_fix_permissions: bool = True) -> WorkerBackend
     if shm_path is None:
         return WorkerBackendStatus(
             False,
-            "file_system sharing strategy requires torch_shm_manager, but it was not found in this torch installation",
+            "file_system sharing strategy requires torch_shm_manager, "
+            "but it was not found in this torch installation",
             strategy,
             None,
         )
@@ -116,7 +138,8 @@ def inspect_worker_backend(*, try_fix_permissions: bool = True) -> WorkerBackend
     if not try_fix_permissions:
         return WorkerBackendStatus(
             False,
-            "torch_shm_manager is not executable under file_system sharing; set num_workers=0 or chmod +x the binary",
+            "torch_shm_manager is not executable under file_system "
+            "sharing; set num_workers=0 or chmod +x the binary",
             strategy,
             shm_path_str,
         )
@@ -141,8 +164,8 @@ def inspect_worker_backend(*, try_fix_permissions: bool = True) -> WorkerBackend
 def resolve_num_workers(
     requested_num_workers: int,
     *,
-    strict: bool = False,
-    try_fix_permissions: bool = True,
+    strict: bool = True,
+    try_fix_permissions: bool = False,
 ) -> tuple[int, WorkerBackendStatus]:
     """Resolve an effective worker count for private runtime call sites."""
 
@@ -151,7 +174,9 @@ def resolve_num_workers(
 
     if requested_num_workers == 0:
         shm_path = _torch_shm_manager_path()
-        status = WorkerBackendStatus(True, None, _get_sharing_strategy(), str(shm_path) if shm_path is not None else None)
+        status = WorkerBackendStatus(
+            True, None, _get_sharing_strategy(), str(shm_path) if shm_path is not None else None
+        )
         return 0, status
 
     status = inspect_worker_backend(try_fix_permissions=try_fix_permissions)

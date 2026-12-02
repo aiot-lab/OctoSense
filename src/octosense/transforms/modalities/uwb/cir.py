@@ -9,7 +9,6 @@ from octosense.io.tensor import RadioTensor, is_tracking_meta
 from octosense.transforms.core.base import BaseTransform
 from octosense.transforms.core.registry import registered_operator
 
-
 # ---------------------------------------------------------------------------
 # LeadingEdgeDetection
 # ---------------------------------------------------------------------------
@@ -21,28 +20,27 @@ from octosense.transforms.core.registry import registered_operator
     description="Detect leading edge (first path) in UWB CIR.",
 )
 class LeadingEdgeDetection(BaseTransform):
-    """Detect leading edge (first path arrival) in UWB CIR.
+    """Zero CIR taps before the first power-threshold crossing.
 
-    Uses threshold-based detection on the CIR power profile to identify
-    the first arriving path, which corresponds to the direct (line-of-sight)
-    signal component.
-
-    The output tensor has the same shape as input, with a binary mask
-    where 1 indicates taps at or after the detected leading edge.
-
-    Args:
-        threshold: Detection threshold as fraction of peak power (default 0.5).
-            Lower values detect weaker first paths but increase false alarm rate.
-        axis: CIR tap axis name (default ``"tap"``).
+    Return the masked complex CIR, not a binary mask. The detected index is a
+    threshold estimate and does not establish that the path is line of sight.
     """
 
     def __init__(self, threshold: float = 0.5, axis: str = "tap") -> None:
+        """Configure leading-edge thresholding along the CIR tap axis.
+
+        Args:
+            threshold (float, optional): Fraction of peak power used with an inclusive
+                comparison. Default: ``0.5``.
+            axis (str, optional): CIR tap axis. Default: ``"tap"``.
+        """
         super().__init__()
         self.threshold = threshold
         self.axis = axis
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex taps and bandwidth metadata in Hz."""
         return AxisContract(
             required_axes=[self.axis],
             dtype_constraint="complex",
@@ -53,10 +51,21 @@ class LeadingEdgeDetection(BaseTransform):
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain the selected CIR tap axis."""
         return AxisContract(output_axes=[self.axis])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Suppress taps before the first inclusive peak-power threshold crossing.
+
+        Args:
+            x (RadioTensor): Complex CIR containing the configured tap axis.
+
+        Returns:
+            RadioTensor: Same-shaped masked CIR. With history tracking enabled, copied
+                metadata receives leading-edge indices with the tap dimension removed.
+                Otherwise metadata is shared. An all-zero CIR crosses at the first tap;
+                if no tap crosses, all output taps are zero. Input values are not mutated.
+        """
 
         dim = x.axis_schema.index(self.axis)
         data = x.as_tensor()
@@ -112,12 +121,19 @@ class CIRNormalize(BaseTransform):
     """
 
     def __init__(self, axis: str = "tap", eps: float = 1e-12) -> None:
+        """Configure peak-magnitude normalization of CIR taps.
+
+        Args:
+            axis (str, optional): Reduction axis. Default: ``"tap"``.
+            eps (float, optional): Minimum peak-magnitude denominator. Default: ``1e-12``.
+        """
         super().__init__()
         self.axis = axis
         self.eps = eps
 
     @property
     def input_contract(self) -> AxisContract:
+        """Require complex data on the selected tap axis."""
         return AxisContract(
             required_axes=[self.axis],
             dtype_constraint="complex",
@@ -125,10 +141,19 @@ class CIRNormalize(BaseTransform):
 
     @property
     def output_contract(self) -> AxisContract:
+        """Retain the selected tap axis."""
         return AxisContract(output_axes=[self.axis])
 
     def forward(self, x: RadioTensor) -> RadioTensor:
-        self._validate_input(x)
+        """Divide each CIR by its peak magnitude, clamped below by epsilon.
+
+        Args:
+            x (RadioTensor): Complex CIR signal.
+
+        Returns:
+            RadioTensor: Same-shaped complex data with relative phase retained.
+                Metadata is copied when tracking history, otherwise shared.
+        """
 
         dim = x.axis_schema.index(self.axis)
         data = x.as_tensor()

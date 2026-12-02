@@ -1,13 +1,11 @@
-"""Benchmark package root exposing the canonical public benchmark surface."""
+"""Benchmark package root exposing persisted run verification and metrics."""
 
 from __future__ import annotations
 
-from octosense.benchmarks.api import evaluate, materialize
-from octosense.benchmarks.artifacts.materialization import BenchmarkArtifactMaterializationOptions
-
+from octosense.benchmarks import metrics
+from octosense.benchmarks.api import verify_run
 
 __all__ = [
-    "BenchmarkArtifactMaterializationOptions",
-    "evaluate",
-    "materialize",
+    "metrics",
+    "verify_run",
 ]

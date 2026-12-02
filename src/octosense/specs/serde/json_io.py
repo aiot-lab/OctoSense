@@ -13,10 +13,35 @@ from octosense.specs.serde.canonical import (
 
 
 def dump_json(document: SerializableDocument) -> str:
+    """Return normalized, indented JSON with sorted keys and a trailing newline.
+
+    Args:
+        document: Benchmark spec or run manifest to serialize.
+
+    Returns:
+        str: JSON text; this function does not write a file.
+
+    Raises:
+        TypeError: If a retained field is not JSON-serializable.
+    """
     return json.dumps(normalize_document(document), indent=2, sort_keys=True) + "\n"
 
 
 def load_json(payload_or_path: str | Path) -> SerializableDocument:
+    """Parse a benchmark spec or run manifest from JSON text or a UTF-8 file.
+
+    Args:
+        payload_or_path: A ``Path`` to read, JSON text beginning with ``{`` or
+            ``[``, or an existing filename. Other strings are parsed as JSON.
+
+    Returns:
+        BenchmarkSpec or RunManifest: The document selected by kind or field set.
+
+    Raises:
+        OSError: If reading an explicitly selected file fails.
+        ValueError: If JSON is invalid, does not contain an object, or does not
+            identify a supported document. Nested schema errors propagate.
+    """
     payload = _read_text(payload_or_path)
     data = json.loads(payload)
     if not isinstance(data, dict):

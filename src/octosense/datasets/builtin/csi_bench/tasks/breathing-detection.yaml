@@ -1,0 +1,8 @@
+task_name: BreathingDetection
+task_id: classification/activity
+label_file: breathing-detection-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- user

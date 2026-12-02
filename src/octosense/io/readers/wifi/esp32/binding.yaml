@@ -89,7 +89,7 @@ fields:
     status: computed
     source_namespace: reader.esp32
     scale: 1.0e-6
-    description: Canonical ESP32 timestamp after reader-side normalization into seconds.
+    description: ESP32 raw microsecond timestamp input scaled to canonical seconds via declarative scale.
   sig_len:
     target: octo.wifi.field.payload_size
     status: exact
@@ -155,3 +155,56 @@ fields:
     status: exact
     source_namespace: vendor.esp32
     description: Raw ESP32 CSI payload array before tensorization.
+extensions:
+  fields:
+    vendor.esp32.field.timestamp_local_counter:
+      code: ESP32_TIMESTAMP_LOCAL_COUNTER
+      preferred_name: timestamp_local_counter
+      category: timing_metadata
+      unit: tick
+      status: vendor_extension
+      source_namespace: vendor.esp32
+      description: Raw ESP32 local timestamp counter before conversion into canonical seconds.
+    octo.wifi.field.frame_type:
+      code: FRAME_TYPE
+      preferred_name: frame_type
+      category: phy_metadata
+      status: stable
+      description: 802.11 frame type label emitted by the capture tool.
+    octo.wifi.field.fft:
+      code: FFT
+      preferred_name: fft
+      category: device_status
+      status: stable
+      description: FFT-related gain or scaling metadata reported by the device.
+    octo.wifi.field.rx_state:
+      code: RX_STATE
+      preferred_name: rx_state
+      category: device_status
+      status: stable
+      description: Receiver-state bits exposed by the hardware or firmware.
+    octo.wifi.field.first_word:
+      code: FIRST_WORD
+      preferred_name: first_word
+      category: device_status
+      status: stable
+      description: Device-specific first-word flag or marker associated with one capture.
+    octo.wifi.field.format:
+      code: FORMAT
+      preferred_name: format
+      category: format_metadata
+      status: stable
+      description: Reader-specific packet format identifier.
+    octo.wifi.field.format_type:
+      code: FORMAT_TYPE
+      preferred_name: format_type
+      category: format_metadata
+      status: stable
+      description: Reader-specific packet format subtype identifier.
+  provenance:
+    octo.wifi.provenance.device_type:
+      code: DEVICE_TYPE
+      preferred_name: device_type
+      category: device_identity
+      status: stable
+      description: Hardware device-type label emitted by the capture tool.

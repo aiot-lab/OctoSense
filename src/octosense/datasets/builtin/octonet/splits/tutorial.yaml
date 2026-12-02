@@ -1,0 +1,9 @@
+name: tutorial
+description: Fixed 10/10/10 train/val/test teaching split over the 30-record five-node FMCW tutorial subset.
+strategy: manifest
+file: tutorial.parquet
+variant: tutorial
+splits:
+- train
+- val
+- test

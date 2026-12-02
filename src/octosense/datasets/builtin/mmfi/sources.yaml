@@ -1,0 +1,27 @@
+schema_version: 1
+dataset_id: mmfi
+sources:
+  e01:
+    kind: http_archive
+    url: https://drive.usercontent.google.com/download?id=1ExV3AQeHstQ3Z1VBFOC0z1BDtTD5nZ1B&export=download&confirm=t
+    filename: E01.zip
+    size: 22301071119
+    environment: E01
+  e02:
+    kind: http_archive
+    url: https://drive.usercontent.google.com/download?id=1oIPGmsjDlzQsnTDVzIhYRQq-3BHTxQ8o&export=download&confirm=t
+    filename: E02.zip
+    size: 20886295287
+    environment: E02
+  e03:
+    kind: http_archive
+    url: https://drive.usercontent.google.com/download?id=1WjfPToIpi1a0cRYBvIr2yZoq_2jQpPQq&export=download&confirm=t
+    filename: E03.zip
+    size: 18864127686
+    environment: E03
+  e04:
+    kind: http_archive
+    url: https://drive.usercontent.google.com/download?id=1-XTwxO0ymJ1AtI5HsOOjD-XTrIHKPaA1&export=download&confirm=t
+    filename: E04.zip
+    size: 20953639005
+    environment: E04

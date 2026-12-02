@@ -22,6 +22,7 @@ class TaskOutputSpec:
             raise ValueError("primary_metric cannot be empty")
 
     def to_dict(self) -> dict[str, str]:
+        """Return task type, output kind, and primary metric as string fields."""
         return asdict(self)
 
 

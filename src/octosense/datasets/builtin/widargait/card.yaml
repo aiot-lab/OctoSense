@@ -1,41 +1,51 @@
+schema_version: 1
 dataset_id: widargait
-display_name: WiFi Gait
-modalities:
-  - wifi
-supported_variants:
-  - default
-access:
-  kind: manual_only
-  public_urls:
-    - https://tns.thss.tsinghua.edu.cn/widar3.0/index.html
-  note: >-
-    WidarGait is distributed alongside the Widar3 project resources. Download the
-    gait subset from the official Widar3.0 release channels and place it under
-    the configured dataset root.
-license:
-  name: ""
-  spdx_id:
-  source_url:
-  redistribution_allowed: false
-  note: ""
-download:
-  allow_automated_download: false
-  requires_explicit_opt_in: true
-  supported_parts: []
-  note: ""
+display_name: WidarGait (GaitID/GaitSense)
 paper:
-  title: "GaitSense: Towards Ubiquitous Gait-Based Human Identification with Wi-Fi"
+  title: 'GaitSense: Towards Ubiquitous Gait-Based Human Identification with Wi-Fi'
   url: https://doi.org/10.1145/3466638
   authors:
-    - Yi Zhang
-    - Yue Zheng
-    - Guidong Zhang
-    - Kun Qian
-    - Chen Qian
-    - Zheng Yang
-  citation_text: >-
-    Zhang, Y., Zheng, Y., Zhang, G., Qian, K., Qian, C., and Yang, Z. GaitSense:
-    Towards Ubiquitous Gait-Based Human Identification with Wi-Fi. ACM
-    Transactions on Sensor Networks, 2022.
+  - Yi Zhang
+  - Yue Zheng
+  - Guidong Zhang
+  - Kun Qian
+  - Chen Qian
+  - Zheng Yang
+  citation_text: 'Zhang, Y., Zheng, Y., Zhang, G., Qian, K., Qian, C., and Yang, Z. GaitSense:
+    Towards Ubiquitous Gait-Based Human Identification with Wi-Fi. ACM Transactions on Sensor
+    Networks, 2022.'
+license:
+  name: Unspecified
+  spdx_id: null
+  source_url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/
+  redistribution_allowed: false
+access:
+  kind: public_download
+  release_url: https://cloud.tsinghua.edu.cn/d/2760bb9557ca4d09a74d/
 storage:
   default_root_subdir: widargait
+modalities:
+  wifi:
+    representations:
+      raw_csi:
+        reader_id: wifi/iwl5300
+        params:
+          allow_unknown_frequency: true
+variants:
+  full:
+    description: Complete public WidarGait raw CSI release across all eight archives.
+    sources:
+      wifi/raw_csi:
+      - raw_20190627
+      - raw_20190706_sup
+      - raw_20190706
+      - raw_20190707_sup
+      - raw_20190707
+      - raw_20190713
+      - raw_20190718
+      - raw_20190719
+default:
+  variant: full
+  modality: wifi
+  representation: raw_csi
+  task: gait-identification

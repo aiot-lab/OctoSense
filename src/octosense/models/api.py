@@ -1,60 +1,59 @@
-"""Canonical public API for model loading."""
+"""Public constructors for registered models and their contracts."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from octosense.models.handles import ModelHandle, instantiate_model_handle
-from octosense.models.registry import _get_model_registration, _normalize_entry_overrides
-from octosense.models.weights.loaders import normalize_weights_id
+from torch import nn
+
+from octosense.models.handles import ModelHandle
+from octosense.models.registry import _build_model_from_normalized
 
 
-def _build_handle(
+def _model_handle(
+    model_id: str,
+    weights_id: str | None,
+    model_kwargs: dict[str, Any],
+    *,
+    function_name: str,
+) -> ModelHandle:
+    if "entry_overrides" in model_kwargs:
+        raise TypeError(
+            f"octosense.models.{function_name}(...) no longer accepts 'entry_overrides'; "
+            "pass model constructor overrides directly as keyword arguments."
+        )
+    return ModelHandle(model_id=model_id, weights_id=weights_id, overrides=model_kwargs)
+
+
+def defer(
     model_id: str,
     *,
     weights_id: str | None = None,
-    entry_overrides: dict[str, Any] | None = None,
-    **kwargs: Any,
+    **model_kwargs: Any,
 ) -> ModelHandle:
-    normalized_model_id = _get_model_registration(model_id).model_id
-    normalized_entry_overrides = _normalize_entry_overrides(
-        normalized_model_id,
-        entry_overrides=entry_overrides,
-        **kwargs,
-    )
-    normalized_weights_id = normalize_weights_id(
-        normalized_model_id,
-        weights_id=weights_id,
-    )
-    return ModelHandle(
-        model_id=normalized_model_id,
-        weights_id=normalized_weights_id,
-        entry_overrides=normalized_entry_overrides,
-    )
+    """Inspect a registered model's input and output contracts without allocating parameters."""
+    return _model_handle(model_id, weights_id, model_kwargs, function_name="defer")
 
 
 def load(
     model_id: str,
     *,
     weights_id: str | None = None,
-    entry_overrides: dict[str, Any] | None = None,
-    **kwargs: Any,
-):
-    """Resolve the canonical model surface.
+    **model_kwargs: Any,
+) -> nn.Module:
+    """Construct a registered model with all required dimensions supplied explicitly.
 
-    Returns an instantiated module once boundary-owned materialization requirements
-    are satisfied; otherwise returns a deferred ``ModelHandle``.
+    Pass a registered ``weights_id`` to load pretrained weights. Omitting it
+    initializes the model randomly. Use :func:`defer` to inspect contracts before
+    the dimensions are known.
     """
-
-    handle = _build_handle(
-        model_id,
-        weights_id=weights_id,
-        entry_overrides=entry_overrides,
-        **kwargs,
+    handle = _model_handle(model_id, weights_id, model_kwargs, function_name="load")
+    if handle.unresolved_overrides:
+        missing = ", ".join(handle.unresolved_overrides)
+        raise ValueError(f"Model {handle.model_id!r} requires constructor arguments: {missing}.")
+    return _build_model_from_normalized(
+        handle.model_id, handle.overrides, weights_id=handle.weights_id
     )
-    if handle.can_instantiate():
-        return instantiate_model_handle(handle)
-    return handle
 
 
-__all__ = ["load"]
+__all__ = ["defer", "load"]

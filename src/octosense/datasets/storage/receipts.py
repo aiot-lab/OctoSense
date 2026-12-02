@@ -13,6 +13,28 @@ DATASET_RECEIPT_SCHEMA_VERSION = 1
 
 @dataclass(frozen=True)
 class DatasetDownloadReceipt:
+    """Record local download provenance, access policy, and optional source checksums.
+
+    Attributes:
+        dataset_id (str): Registered dataset identifier.
+        display_name (str | None): Human-readable dataset name.
+        resolved_root (str | None): Resolved local dataset storage directory.
+        license (dict[str, object]): License declaration copied from the catalog.
+        access (dict[str, object]): Dataset access declaration.
+        download_policy (dict[str, object]): Download and staging policy.
+        selected_part (str | None): Downloaded source-part identifier.
+        selected_source_url (str | None): URL selected for this download.
+        transport (str | None): Transport or downloader identifier.
+        downloaded_at (str | None): Recorded download timestamp.
+        downloads_dir (str | None): Directory holding downloaded source files.
+        source_root (str | None): Directory holding the unpacked source payload.
+        force_download (bool): Whether replacement was explicitly requested.
+        note (str | None): Optional user-supplied provenance note.
+        checksums (list[dict[str, object]]): Digest records for downloaded files.
+        sources (list[dict[str, object]]): Selected source descriptors.
+        schema_version (int): Receipt format version.
+    """
+
     dataset_id: str
     display_name: str | None = None
     resolved_root: str | None = None
@@ -32,51 +54,40 @@ class DatasetDownloadReceipt:
     schema_version: int = DATASET_RECEIPT_SCHEMA_VERSION
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "DatasetDownloadReceipt":
+    def from_dict(cls, payload: dict[str, Any]) -> DatasetDownloadReceipt:
+        """Normalize serialized receipt fields and copy nested metadata mappings.
+
+        Args:
+            payload (dict[str, Any]): Serialized field mapping to reconstruct or persist.
+        """
         return cls(
             dataset_id=str(payload["dataset_id"]),
             display_name=(
-                str(payload["display_name"])
-                if payload.get("display_name") is not None
-                else None
+                str(payload["display_name"]) if payload.get("display_name") is not None else None
             ),
             resolved_root=(
-                str(payload["resolved_root"])
-                if payload.get("resolved_root") is not None
-                else None
+                str(payload["resolved_root"]) if payload.get("resolved_root") is not None else None
             ),
             license=dict(payload.get("license", {})),
             access=dict(payload.get("access", {})),
             download_policy=dict(payload.get("download_policy", {})),
             selected_part=(
-                str(payload["selected_part"])
-                if payload.get("selected_part") is not None
-                else None
+                str(payload["selected_part"]) if payload.get("selected_part") is not None else None
             ),
             selected_source_url=(
                 str(payload["selected_source_url"])
                 if payload.get("selected_source_url") is not None
                 else None
             ),
-            transport=(
-                str(payload["transport"])
-                if payload.get("transport") is not None
-                else None
-            ),
+            transport=(str(payload["transport"]) if payload.get("transport") is not None else None),
             downloaded_at=(
-                str(payload["downloaded_at"])
-                if payload.get("downloaded_at") is not None
-                else None
+                str(payload["downloaded_at"]) if payload.get("downloaded_at") is not None else None
             ),
             downloads_dir=(
-                str(payload["downloads_dir"])
-                if payload.get("downloads_dir") is not None
-                else None
+                str(payload["downloads_dir"]) if payload.get("downloads_dir") is not None else None
             ),
             source_root=(
-                str(payload["source_root"])
-                if payload.get("source_root") is not None
-                else None
+                str(payload["source_root"]) if payload.get("source_root") is not None else None
             ),
             force_download=bool(payload.get("force_download", False)),
             note=str(payload["note"]) if payload.get("note") is not None else None,
@@ -86,6 +97,7 @@ class DatasetDownloadReceipt:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this record as a dictionary suitable for metadata consumers."""
         return {
             "schema_version": self.schema_version,
             "dataset_id": self.dataset_id,
@@ -108,39 +120,57 @@ class DatasetDownloadReceipt:
 
 
 def receipt_path(dataset_root: str | Path) -> Path:
+    """Return the canonical receipt path inside a dataset root without creating it.
+
+    Args:
+        dataset_root (str | Path): Explicit dataset root override for artifact construction.
+    """
     return Path(dataset_root) / DATASET_RECEIPT_NAME
 
 
 def load_receipt(dataset_root: str | Path) -> DatasetDownloadReceipt | None:
+    """Read a dataset receipt, returning ``None`` only when the receipt file is absent.
+
+    Args:
+        dataset_root (str | Path): Explicit dataset root override for artifact construction.
+
+    Raises:
+        ValueError: The existing receipt file contains corrupt JSON or an invalid schema.
+        OSError: The existing receipt file cannot be read.
+    """
     path = receipt_path(dataset_root)
-    if not path.exists():
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Corrupt dataset receipt JSON at {path}: {exc}") from exc
     if not isinstance(payload, dict):
-        return None
+        raise ValueError(
+            f"Invalid dataset receipt schema at {path}: expected JSON object, "
+            f"got {type(payload).__name__}"
+        )
     try:
         return DatasetDownloadReceipt.from_dict(payload)
-    except (KeyError, TypeError, ValueError):
-        return None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid dataset receipt schema at {path}: {exc}") from exc
 
 
 def write_dataset_receipt(
     dataset_root: str | Path,
     receipt: DatasetDownloadReceipt | dict[str, Any],
 ) -> Path:
+    """Write or replace the canonical JSON receipt inside an existing dataset directory.
+
+    Args:
+        dataset_root (str | Path): Explicit dataset root override for artifact construction.
+        receipt (DatasetDownloadReceipt | dict[str, Any]): Download receipt object or equivalent
+            mapping to write.
+    """
     payload = receipt.to_dict() if isinstance(receipt, DatasetDownloadReceipt) else dict(receipt)
     path = receipt_path(dataset_root)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    return path
-
-
-def write_receipt(dataset_id: str, payload: dict[str, Any], root: str | Path | None = None) -> Path:
-    base = Path(root) if root is not None else Path.home() / ".cache" / "octosense" / "datasets"
-    base.mkdir(parents=True, exist_ok=True)
-    path = base / f"{dataset_id}.receipt.json"
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return path
 
@@ -152,5 +182,4 @@ __all__ = [
     "load_receipt",
     "receipt_path",
     "write_dataset_receipt",
-    "write_receipt",
 ]

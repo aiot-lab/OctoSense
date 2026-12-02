@@ -44,15 +44,18 @@ class FeatureSchema:
             raise ValueError(f"Duplicate feature names: {duplicates}")
 
     def get_field(self, name: str) -> FeatureField | None:
+        """Return the feature definition with the requested name, or ``None``."""
         for feature in self.fields:
             if feature.name == name:
                 return feature
         return None
 
     def has_field(self, name: str) -> bool:
+        """Return whether a feature with the requested name is defined."""
         return self.get_field(name) is not None
 
     def __len__(self) -> int:
+        """Return the number of feature columns."""
         return len(self.fields)
 
 
@@ -84,6 +87,18 @@ class PointSet:
         coordinate_frames: dict[str, Any] | None = None,
         batch_info: BatchInfo | None = None,
     ) -> None:
+        """Wrap point data and its feature schema without copying the tensor.
+
+        Args:
+            data (torch.Tensor): Shape ``(points, features)`` or ``(batch, points, features)``.
+            feature_schema (FeatureSchema): Definition of each final-axis column.
+            variable_dim (str, optional): Variable-size dimension label. Default: ``"point"``.
+            coordinate_frames (dict, optional): Coordinate-system and source annotations.
+            batch_info (BatchInfo, optional): Offsets/lengths or padding mask for unbatching.
+
+        Raises:
+            ValueError: If rank is not two or three, or schema and feature counts differ.
+        """
         if data.ndim not in (2, 3):
             raise ValueError(
                 "PointSet data must be 2D (points, features) or "
@@ -92,7 +107,8 @@ class PointSet:
         num_features = data.shape[-1]
         if num_features != len(feature_schema):
             raise ValueError(
-                f"Data has {num_features} features but schema defines {len(feature_schema)} features"
+                f"Data has {num_features} features but schema "
+                f"defines {len(feature_schema)} features"
             )
         self.data = data
         self.feature_schema = feature_schema
@@ -101,6 +117,7 @@ class PointSet:
         self.batch_info = batch_info
 
     def to_tensor(self) -> torch.Tensor:
+        """Return the underlying tensor directly, without copying its storage."""
         return self.data
 
     @classmethod
@@ -109,10 +126,31 @@ class PointSet:
         tensor: torch.Tensor,
         feature_schema: FeatureSchema,
         variable_dim: str = "point",
-    ) -> "PointSet":
+    ) -> PointSet:
+        """Wrap a tensor with the supplied feature schema and variable-dimension name.
+
+        The tensor is not copied; constructor rank and feature-count validation apply.
+        """
         return cls(tensor, feature_schema, variable_dim)
 
-    def batch(self, pointsets: list["PointSet"], strategy: str = "offsets_lengths") -> "PointSet":
+    def batch(self, pointsets: list[PointSet], strategy: str = "offsets_lengths") -> PointSet:
+        """Pack a nonempty list of point sets using this container's schema.
+
+        Args:
+            pointsets (list[PointSet]): Unbatched, compatible point sets to pack.
+                ``self`` supplies metadata and is not implicitly added to this list.
+            strategy (str, optional): ``"offsets_lengths"`` concatenates points;
+                ``"pad_mask"`` creates zero-padded CPU data and a boolean validity mask.
+                Default: ``"offsets_lengths"``.
+
+        Returns:
+            PointSet: Concatenated ``(sum_points, features)`` or padded
+                ``(batch, max_points, features)`` data with unbatching information.
+                Feature schema and coordinate-frame annotations are shared.
+
+        Raises:
+            ValueError: If the batching strategy is unknown.
+        """
         if strategy == "offsets_lengths":
             all_data = [pointset.data for pointset in pointsets]
             batched_data = torch.cat(all_data, dim=0)
@@ -150,7 +188,17 @@ class PointSet:
 
         raise ValueError(f"Unknown strategy '{strategy}'")
 
-    def unbatch(self) -> list["PointSet"]:
+    def unbatch(self) -> list[PointSet]:
+        """Recover point sets from offsets or a padding mask.
+
+        Returns:
+            list[PointSet]: ``[self]`` when unbatched. Offset slices share storage;
+                boolean-mask selection creates tensors containing only valid rows.
+                Schema and coordinate-frame annotations remain shared.
+
+        Raises:
+            ValueError: If batch metadata uses an unknown strategy.
+        """
         if self.batch_info is None:
             return [self]
 
@@ -220,6 +268,16 @@ class ToPointSet(nn.Module):
         feature_names: list[str] | None = None,
         keep_batch_dim: bool = False,
     ) -> None:
+        """Configure threshold-based conversion from a dense grid to point rows.
+
+        Args:
+            threshold (float, optional): Fraction of the global maximum used as a
+                strict threshold; no local-maximum suppression is performed. Default: ``0.3``.
+            feature_names (list[str], optional): Coordinate-column names followed by
+                the value-column name. Missing names fall back to source axes and ``value``.
+            keep_batch_dim (bool, optional): Include a leading batch/sample index as a
+                feature. Otherwise retain it in coordinate-frame metadata. Default: ``False``.
+        """
         super().__init__()
         self.threshold = float(threshold)
         self.feature_names = None if feature_names is None else list(feature_names)
@@ -238,11 +296,7 @@ class ToPointSet(nn.Module):
         coordinate_axes = list(x.axis_schema.axes)
         batch_indices: torch.Tensor | None = None
         coordinate_values = peak_indices
-        if (
-            not self.keep_batch_dim
-            and coordinate_axes
-            and coordinate_axes[0] in _BATCH_LIKE_AXES
-        ):
+        if not self.keep_batch_dim and coordinate_axes and coordinate_axes[0] in _BATCH_LIKE_AXES:
             batch_indices = peak_indices[:, 0].clone()
             coordinate_axes = coordinate_axes[1:]
             coordinate_values = peak_indices[:, 1:]
@@ -254,9 +308,7 @@ class ToPointSet(nn.Module):
         schema_fields: list[FeatureField] = []
         for index, axis_name in enumerate(coordinate_axes):
             field_name = (
-                resolved_feature_names[index]
-                if index < len(resolved_feature_names)
-                else axis_name
+                resolved_feature_names[index] if index < len(resolved_feature_names) else axis_name
             )
             schema_fields.append(
                 FeatureField(
@@ -312,11 +364,18 @@ class ToPointSet(nn.Module):
         )
 
     def forward(self, x: RadioTensor) -> PointSet:
+        """Select grid cells exceeding the relative threshold and return index/value rows.
+
+        Args:
+            x (RadioTensor): Nonempty dense grid. Complex input is projected to magnitude;
+                real input uses its signed values.
+
+        Returns:
+            PointSet: Rows ``(selected_points, coordinate_columns + 1)`` containing
+                grid indices and values. Coordinates are indices, not physical coordinate
+                values. Input data and metadata are not mutated.
+        """
         return self._to_pointset(x)
 
     def __repr__(self) -> str:
-        return (
-            "ToPointSet("
-            f"threshold={self.threshold}, keep_batch_dim={self.keep_batch_dim}"
-            ")"
-        )
+        return f"ToPointSet(threshold={self.threshold}, keep_batch_dim={self.keep_batch_dim})"

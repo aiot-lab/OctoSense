@@ -1,0 +1,7 @@
+schema_version: 1
+dataset_id: hupr
+sources:
+  hf_release:
+    kind: manual
+    url: https://huggingface.co/datasets/nirajpkini/HuPR
+    filename: HuPR

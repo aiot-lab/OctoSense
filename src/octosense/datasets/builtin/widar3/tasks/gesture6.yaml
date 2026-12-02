@@ -1,0 +1,9 @@
+task_id: classification/gesture
+label_file: gesture6-label.yaml
+target_binding:
+  fields:
+    class_label: label
+leakage_keys:
+- subject_id
+- session_id
+- room_id

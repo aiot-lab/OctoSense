@@ -14,15 +14,36 @@ class TransformStepSpec:
     params: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
+        """Return the operator identifier and a shallow copy of its parameters."""
         return {
             "operator_id": self.operator_id,
             "params": dict(self.params),
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, object] | None) -> "TransformStepSpec":
+    def from_dict(cls, payload: dict[str, object] | None) -> TransformStepSpec:
+        """Parse a named operator step without constructing the operator.
+
+        Args:
+            payload: Operator fields, or ``None`` for an empty step.
+
+        Returns:
+            TransformStepSpec: Identifier and copied parameter mapping.
+
+        Raises:
+            TypeError: If the payload or ``params`` is not a dictionary.
+            ValueError: If unknown fields are supplied.
+        """
         if payload is None:
             return cls()
+        if not isinstance(payload, dict):
+            raise TypeError("TransformStepSpec payload must be a mapping")
+        unknown = set(payload) - {"operator_id", "params"}
+        if unknown:
+            raise ValueError(
+                "TransformStepSpec contains unsupported fields: "
+                f"{', '.join(sorted(str(key) for key in unknown))}"
+            )
         params = payload.get("params", {})
         if not isinstance(params, dict):
             raise TypeError("TransformStepSpec.params must be a mapping")
@@ -41,6 +62,7 @@ class TransformSpec:
     steps: list[TransformStepSpec] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
+        """Serialize preset settings and ordered explicit operator steps."""
         return {
             "preset_id": self.preset_id,
             "params": dict(self.params),
@@ -48,9 +70,30 @@ class TransformSpec:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, object] | None) -> "TransformSpec":
+    def from_dict(cls, payload: dict[str, object] | None) -> TransformSpec:
+        """Parse a preset selection and an ordered list of transform steps.
+
+        Args:
+            payload: Transform fields, or ``None`` for an empty transform spec.
+                Each ``steps`` entry is parsed by ``TransformStepSpec.from_dict``.
+
+        Returns:
+            TransformSpec: Declarative settings; no transform is instantiated.
+
+        Raises:
+            TypeError: If the payload or parameters are not a dictionary or steps are not a list.
+            ValueError: If unknown fields are supplied.
+        """
         if payload is None:
             return cls()
+        if not isinstance(payload, dict):
+            raise TypeError("TransformSpec payload must be a mapping")
+        unknown = set(payload) - {"preset_id", "params", "steps"}
+        if unknown:
+            raise ValueError(
+                "TransformSpec contains unsupported fields: "
+                f"{', '.join(sorted(str(key) for key in unknown))}"
+            )
         params = payload.get("params", {})
         steps = payload.get("steps", [])
         if not isinstance(params, dict):

@@ -9,23 +9,20 @@ import logging
 import struct
 import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
 
-from octosense.io.semantics.loader import load_reader_definition_bundle
-from octosense.io.tensor import RadioTensor, SignalMetadata, build_wifi_csi_axis_schema
-from octosense.io.readers.wifi.base import (
-    BaseWiFiReader,
-    ReaderError,
-    _compact_metadata_kwargs,
-)
 from octosense.io.profiles.wifi import (
     build_centered_wifi_subcarrier_indices,
     channel_to_center_freq,
     resolve_wifi_subcarrier_spacing_hz,
 )
+from octosense.io.readers._base import ReaderError
+from octosense.io.readers._sidecars import load_reader_definition_bundle
+from octosense.io.readers.wifi.base import BaseWiFiReader, _compact_metadata_kwargs
+from octosense.io.tensor import RadioTensor, SignalMetadata, build_axis_schema_for_modality
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +31,7 @@ _CONFIG = _READER_DEFINITION_BUNDLE.config
 LENGTH_STRUCT = struct.Struct(_CONFIG["length_struct"])
 HEADER_STRUCT = struct.Struct(_CONFIG["header_struct"])
 FILE_EXTENSIONS = tuple(_CONFIG["file_extensions"])
-BIT_FIELDS = {
-    str(key): int(value) for key, value in _CONFIG["bit_fields"].items()
-}
+BIT_FIELDS = {str(key): int(value) for key, value in _CONFIG["bit_fields"].items()}
 RATE_HT_MCS_CODE_MASK = BIT_FIELDS["ht_mcs_code_mask"]
 RATE_MCS_MOD_TYPE_POS = BIT_FIELDS["mod_type_pos"]
 RATE_MCS_MOD_TYPE_MSK = BIT_FIELDS["mod_type_mask"]
@@ -50,10 +45,8 @@ RATE_MCS_BEAMFORMING_MSK = BIT_FIELDS["beamforming_mask"]
 CHANNEL_WIDTH = {
     int(key): int(value) for key, value in _CONFIG["channel_width_mhz_by_flag"].items()
 }
-RATE_FORMAT = {
-    int(key): str(value) for key, value in _CONFIG["rate_format_by_mod_type"].items()
-}
-_CANONICAL_DIMENSION_NAMES = tuple(build_wifi_csi_axis_schema().axes)
+RATE_FORMAT = {int(key): str(value) for key, value in _CONFIG["rate_format_by_mod_type"].items()}
+_CANONICAL_DIMENSION_NAMES = tuple(build_axis_schema_for_modality("wifi").axes)
 _CANONICAL_DATA_FORMAT = "complex64[time,subc,tx,rx]"
 
 
@@ -112,7 +105,7 @@ class IWLMVMReader(BaseWiFiReader):
         except Exception as e:
             return False, f"Failed to validate file: {e}"
 
-    def read_file(
+    def read_packets(
         self,
         file_path: str | Path,
         *,
@@ -120,9 +113,26 @@ class IWLMVMReader(BaseWiFiReader):
         n_subc: int | None = None,
         n_tx: int | None = None,
         n_rx: int | None = None,
-        bw: int | None = None,
         bandwidth_mhz: int | None = None,
     ) -> list[RadioTensor]:
+        """Decode an Intel MVM capture and select one compatible frame class.
+
+        Args:
+            file_path (str or Path): Intel MVM binary CSI recording.
+            src_mac (str, optional): Source MAC address used to filter frames.
+            n_subc (int, optional): Required subcarrier count.
+            n_tx (int, optional): Required transmit-antenna count.
+            n_rx (int, optional): Required receive-antenna count.
+            bandwidth_mhz (int, optional): Required bandwidth in MHz.
+
+        Returns:
+            list[RadioTensor]: Frames from the first matching source/shape/bandwidth
+                class, in capture order, with stream sampling metadata.
+
+        Raises:
+            ReaderError: If validation fails, a record is truncated, decoding yields no
+                CSI frames, or no frame class matches the supplied filters.
+        """
         file_path = Path(file_path)
         is_valid, msg = self.validate_format(file_path)
         if not is_valid:
@@ -134,13 +144,31 @@ class IWLMVMReader(BaseWiFiReader):
             while True:
                 offset = f.tell()
                 lengths = f.read(LENGTH_STRUCT.size)
-                if len(lengths) != LENGTH_STRUCT.size:
+                if len(lengths) == 0:
                     break
+                if len(lengths) != LENGTH_STRUCT.size:
+                    raise ReaderError(
+                        "Truncated IWLMVM packet length header",
+                        offset=offset,
+                        context={
+                            "packet_index": packet_index,
+                            "expected": LENGTH_STRUCT.size,
+                            "actual": len(lengths),
+                        },
+                    )
 
                 timestamp_raw, hdr_len, _, data_len = LENGTH_STRUCT.unpack(lengths)
                 header_bytes = f.read(hdr_len)
                 if len(header_bytes) != hdr_len:
-                    break
+                    raise ReaderError(
+                        "Truncated IWLMVM packet header",
+                        offset=offset,
+                        context={
+                            "packet_index": packet_index,
+                            "expected": hdr_len,
+                            "actual": len(header_bytes),
+                        },
+                    )
                 data = f.read(data_len)
                 if len(data) != data_len:
                     raise ReaderError(
@@ -153,9 +181,14 @@ class IWLMVMReader(BaseWiFiReader):
                         },
                     )
 
-                signal = self._parse_packet(timestamp_raw, header_bytes, data)
-                if signal is not None:
-                    signals.append(signal)
+                signal = self._parse_packet(
+                    timestamp_raw,
+                    header_bytes,
+                    data,
+                    packet_index=packet_index,
+                    offset=offset,
+                )
+                signals.append(signal)
                 packet_index += 1
 
         if not signals:
@@ -168,7 +201,6 @@ class IWLMVMReader(BaseWiFiReader):
             n_subc=n_subc,
             n_tx=n_tx,
             n_rx=n_rx,
-            bw=bw,
             bandwidth_mhz=bandwidth_mhz,
         )
         self._assign_stream_sample_rate(selected_signals)
@@ -182,22 +214,20 @@ class IWLMVMReader(BaseWiFiReader):
         n_subc: int | None = None,
         n_tx: int | None = None,
         n_rx: int | None = None,
-        bw: int | None = None,
         bandwidth_mhz: int | None = None,
     ) -> RadioTensor:
         """Merge packet tensors only when the frame payload contract is stable."""
         file_path = Path(file_path)
-        signals = self.read_file(
+        signals = self.read_packets(
             file_path,
             src_mac=src_mac,
             n_subc=n_subc,
             n_tx=n_tx,
             n_rx=n_rx,
-            bw=bw,
             bandwidth_mhz=bandwidth_mhz,
         )
         selection_note: dict[str, object] | None = None
-        if any(value is not None for value in (src_mac, n_subc, n_tx, n_rx, bw, bandwidth_mhz)):
+        if any(value is not None for value in (src_mac, n_subc, n_tx, n_rx, bandwidth_mhz)):
             selected_src_mac, selected_n_subc, selected_n_tx, selected_n_rx, selected_bw = (
                 self._signal_class_signature(signals[0])
             )
@@ -256,31 +286,22 @@ class IWLMVMReader(BaseWiFiReader):
             stacklevel=2,
         )
 
-    def _resolve_bandwidth_filter(
-        self,
-        *,
-        bw: int | None,
-        bandwidth_mhz: int | None,
-    ) -> int | None:
-        if bw is not None and bandwidth_mhz is not None and int(bw) != int(bandwidth_mhz):
-            raise ValueError("bw and bandwidth_mhz must match when both are provided")
-        if bw is not None:
-            return int(bw)
-        if bandwidth_mhz is not None:
-            return int(bandwidth_mhz)
-        return None
-
     def _signal_class_signature(
         self,
         signal: RadioTensor,
     ) -> tuple[str, int, int, int, int]:
         extra = signal.metadata.extra
+        bw_mhz = (
+            int(round(float(signal.metadata.bandwidth) / 1.0e6))
+            if signal.metadata.bandwidth is not None
+            else int(extra.get("bandwidth", 0))
+        )
         return (
             str(extra.get("mac_src", "")).lower(),
             int(extra.get("n_subc", signal.shape[1])),
             int(extra.get("n_tx", signal.shape[2])),
             int(extra.get("n_rx", signal.shape[3])),
-            int(extra.get("bandwidth", 0)),
+            bw_mhz,
         )
 
     def _signal_matches_filters(
@@ -317,14 +338,10 @@ class IWLMVMReader(BaseWiFiReader):
         n_subc: int | None,
         n_tx: int | None,
         n_rx: int | None,
-        bw: int | None,
         bandwidth_mhz: int | None,
     ) -> tuple[list[RadioTensor], dict[str, object] | None]:
-        resolved_bw = self._resolve_bandwidth_filter(bw=bw, bandwidth_mhz=bandwidth_mhz)
-        if all(
-            value is None
-            for value in (src_mac, n_subc, n_tx, n_rx, resolved_bw)
-        ):
+        resolved_bw = None if bandwidth_mhz is None else int(bandwidth_mhz)
+        if all(value is None for value in (src_mac, n_subc, n_tx, n_rx, resolved_bw)):
             return signals, None
 
         selected_signature: tuple[str, int, int, int, int] | None = None
@@ -371,12 +388,22 @@ class IWLMVMReader(BaseWiFiReader):
         }
 
     def _parse_packet(
-        self, timestamp_raw: bytes, header_bytes: bytes, data_bytes: bytes
-    ) -> RadioTensor | None:
+        self,
+        timestamp_raw: bytes,
+        header_bytes: bytes,
+        data_bytes: bytes,
+        *,
+        packet_index: int,
+        offset: int,
+    ) -> RadioTensor:
         try:
             headers = HEADER_STRUCT.unpack(header_bytes[: HEADER_STRUCT.size])
-        except struct.error:
-            return None
+        except struct.error as exc:
+            raise ReaderError(
+                "Malformed IWLMVM packet header",
+                offset=offset,
+                context={"packet_index": packet_index, "detail": str(exc)},
+            ) from exc
 
         csi_size = headers[0]
         ftm_clock = headers[1]
@@ -395,15 +422,31 @@ class IWLMVMReader(BaseWiFiReader):
         # timestamp source.
         try:
             local_timestamp_nano = int(timestamp_raw.decode("ascii").strip("\x00"))
-        except Exception:
-            local_timestamp_nano = 0
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ReaderError(
+                "Invalid IWLMVM packet timestamp",
+                offset=offset,
+                context={
+                    "packet_index": packet_index,
+                    "timestamp_raw": timestamp_raw.decode("ascii", errors="ignore"),
+                    "detail": str(exc),
+                },
+            ) from exc
 
         # Parse CSI data
         complex_vals = np.frombuffer(data_bytes, dtype="<i2")
         complex_vals = complex_vals[::2] + 1j * complex_vals[1::2]
         expected = n_tx * n_rx * n_subc
         if complex_vals.size < expected:
-            return None
+            raise ReaderError(
+                "Malformed IWLMVM CSI payload",
+                offset=offset,
+                context={
+                    "packet_index": packet_index,
+                    "expected_complex_values": expected,
+                    "actual_complex_values": int(complex_vals.size),
+                },
+            )
         complex_vals = complex_vals[:expected]
         csi_matrix = complex_vals.reshape(n_tx, n_rx, n_subc).transpose(2, 0, 1)
 
@@ -424,7 +467,9 @@ class IWLMVMReader(BaseWiFiReader):
             csi_size=csi_size,
             ftm_clock=ftm_clock,
         )
-        return RadioTensor.from_reader(data, build_wifi_csi_axis_schema(), metadata=metadata)
+        tensor = RadioTensor(data, build_axis_schema_for_modality("wifi"), metadata=metadata)
+        tensor.validate()
+        return tensor
 
     def _validate_mergeable_packets(
         self,
@@ -469,7 +514,8 @@ class IWLMVMReader(BaseWiFiReader):
         )
         dropped_packets = len(signals) - len(dominant_signals)
         logger.warning(
-            "IWLMVM dominant merge_policy kept payload shape %s and dropped %s mixed-shape packets for %s",
+            "IWLMVM dominant merge_policy kept payload shape %s and dropped %s "
+            "mixed-shape packets for %s",
             dominant_shape,
             dropped_packets,
             file_path,
@@ -516,24 +562,28 @@ class IWLMVMReader(BaseWiFiReader):
 
         # Use channel to compute center frequency
         center_freq: float | None = None
-        if self.channel is not None:
+        if self.channel is not None and self.channel != 0:
             try:
                 center_freq = channel_to_center_freq(self.channel)
-            except ValueError:
-                center_freq = None
+            except ValueError as exc:
+                raise ReaderError(
+                    f"Unknown WiFi channel number: {self.channel}",
+                    context={"channel": self.channel},
+                ) from exc
 
-        metadata = SignalMetadata(
-            **_compact_metadata_kwargs(
+        metadata_kwargs = cast(
+            dict[str, Any],
+            _compact_metadata_kwargs(
                 modality="wifi",
                 center_freq=center_freq,
                 bandwidth=bandwidth,
                 subcarrier_spacing=resolve_wifi_subcarrier_spacing_hz(rate_format=rate_format),
-                subcarrier_indices=build_centered_wifi_subcarrier_indices(n_subc).tolist(),
                 reader_id=self.reader_id,
                 capture_device=self.device_name,
                 data_version=f"seq_{seq}",
-            )
+            ),
         )
+        metadata = SignalMetadata(**metadata_kwargs)
 
         metadata.set_coord("time", np.array([0.0]), unit="s")
         metadata.set_coord("subc", build_centered_wifi_subcarrier_indices(n_subc), unit="index")
