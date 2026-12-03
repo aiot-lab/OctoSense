@@ -2,10 +2,15 @@
 
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+UV_VERSION = "0.9.13"
+REFERENCE_PYTHON = "3.8.20"
+FRAMEWORK_PYTHON = "3.12"
 REFERENCE_PACKAGES = (
     "numpy==1.24.4",
     "pandas==2.0.3",
@@ -46,42 +51,118 @@ FRAMEWORK_INDEX = (
 )
 
 
-def ensure_reference_python(work_dir, official_root):
-    """Return the reference Python, installing or repairing its dependencies."""
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise RuntimeError("The reference environment requires a Linux x86_64 Colab runtime.")
-    work_dir = Path(work_dir).expanduser().resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
-    # Keep the installer and reference dependencies outside the notebook kernel.
-    installer = work_dir / "installer"
-    installer_python = installer / "bin" / "python"
-    if not installer_python.is_file():
-        subprocess.run([sys.executable, "-m", "venv", str(installer)], check=True)
-    subprocess.run(
-        [
-            str(installer_python),
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "uv==0.9.13",
-        ],
-        check=True,
-    )
-    uv = [str(installer_python), "-m", "uv"]
+def _python_env(work_dir):
     env = dict(
         os.environ, UV_PYTHON_INSTALL_DIR=str(work_dir / "python"), PYTHONDONTWRITEBYTECODE="1"
     )
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
-    subprocess.run([*uv, "python", "install", "3.8.20"], env=env, check=True)
-    reference = work_dir / "reference"
-    python = reference / "bin" / "python"
-    if not python.is_file():
-        subprocess.run([*uv, "venv", "--python", "3.8.20", str(reference)], env=env, check=True)
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+def _uv_usable(binary, env):
+    if not binary.is_file():
+        return False
+    try:
+        probe = subprocess.run([str(binary), "--version"], env=env, capture_output=True, text=True)
+    except OSError:
+        return False
+    return probe.returncode == 0 and probe.stdout.split()[:2] == ["uv", UV_VERSION]
+
+
+def _ensure_uv(work_dir, env):
+    work_dir.mkdir(parents=True, exist_ok=True)
+    target = work_dir / f"uv-{UV_VERSION}"
+    binary = target / "bin/uv"
+    if _uv_usable(binary, env):
+        return str(binary)
+
+    # The kernel already has pip. Install uv's native binary in a private directory
+    # so Python's venv/ensurepip and the notebook's package environment stay out of setup.
+    with TemporaryDirectory(prefix="uv-bootstrap-", dir=work_dir) as temp_dir:
+        staged = Path(temp_dir) / "package"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-deps",
+                "--only-binary=:all:",
+                "--target",
+                str(staged),
+                f"uv=={UV_VERSION}",
+            ],
+            env=env,
+            check=True,
+        )
+        if not _uv_usable(staged / "bin/uv", env):
+            raise RuntimeError(f"The uv {UV_VERSION} wheel did not provide a usable uv binary.")
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink(missing_ok=True)
+        staged.rename(target)
+    return str(binary)
+
+
+def _venv_usable(root, python, version, env):
+    if not python.is_file() or not (root / "pyvenv.cfg").is_file():
+        return False
+    check = (
+        "import sys; from pathlib import Path; "
+        "expected = tuple(map(int, sys.argv[2].split('.'))); "
+        "valid = Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve() "
+        "and sys.version_info[:len(expected)] == expected; "
+        "sys.exit(0 if valid else 1)"
+    )
+    try:
+        probe = subprocess.run(
+            [str(python), "-I", "-c", check, str(root), version], env=env, capture_output=True
+        )
+    except OSError:
+        return False
+    return probe.returncode == 0
+
+
+def _ensure_venv(uv, root, version, env):
+    python = root / "bin/python"
+    if _venv_usable(root, python, version, env):
+        return python
+    subprocess.run([uv, "python", "install", "--no-bin", version], env=env, check=True)
     subprocess.run(
         [
-            *uv,
+            uv,
+            "venv",
+            "--clear",
+            "--no-project",
+            "--managed-python",
+            "--no-python-downloads",
+            "--python",
+            version,
+            str(root),
+        ],
+        env=env,
+        check=True,
+    )
+    if not _venv_usable(root, python, version, env):
+        raise RuntimeError(f"Unable to create the Python {version} environment at {root}.")
+    return python
+
+
+def ensure_reference_python(work_dir, official_root):
+    """Return the reference Python, installing or repairing its dependencies."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise RuntimeError("The reference environment requires a Linux x86_64 Colab runtime.")
+    work_dir = Path(work_dir).expanduser().resolve()
+    env = _python_env(work_dir)
+    uv = _ensure_uv(work_dir, env)
+    python = _ensure_venv(uv, work_dir / "reference", REFERENCE_PYTHON, env)
+    subprocess.run(
+        [
+            uv,
             "pip",
             "install",
             "--python",
@@ -104,33 +185,28 @@ def ensure_reference_python(work_dir, official_root):
         "sys.path.insert(0, sys.argv[1]); import Datasets, Models, func_utils"
     )
     subprocess.run([str(python), "-c", checks, str(official_root)], env=env, check=True)
-    subprocess.run([*uv, "pip", "check", "--python", str(python)], env=env, check=True)
+    subprocess.run([uv, "pip", "check", "--python", str(python)], env=env, check=True)
     return python
 
 
 def ensure_framework_python(work_dir, repo, wheel):
     """Use the notebook's OctoSense or install the same candidate for Python 3.12."""
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
-    env.pop("PYTHONHOME", None)
-    env.pop("PYTHONPATH", None)
+    work_dir = Path(work_dir).expanduser().resolve()
+    env = _python_env(work_dir)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    probe_env = env.copy()
     if wheel is None:
-        env["PYTHONPATH"] = str(repo / "src")
+        probe_env["PYTHONPATH"] = str(repo / "src")
     check = "from octosense.datasets.builtin.operanet.rfcrate_reproduction import export"
-    probe = subprocess.run([sys.executable, "-c", check], env=env, capture_output=True)
+    probe = subprocess.run([sys.executable, "-c", check], env=probe_env, capture_output=True)
     if probe.returncode == 0:
         return Path(sys.executable)
 
-    # The reference environment setup already installed uv in this directory.
-    uv = [str(work_dir / "installer/bin/python"), "-m", "uv"]
-    env["UV_PYTHON_INSTALL_DIR"] = str(work_dir / "python")
-    python = work_dir / "framework/bin/python"
-    if not python.is_file():
-        subprocess.run(
-            [*uv, "venv", "--python", "3.12", str(python.parent.parent)], env=env, check=True
-        )
+    uv = _ensure_uv(work_dir, env)
+    python = _ensure_venv(uv, work_dir / "framework", FRAMEWORK_PYTHON, env)
     subprocess.run(
         [
-            *uv,
+            uv,
             "pip",
             "install",
             "--python",

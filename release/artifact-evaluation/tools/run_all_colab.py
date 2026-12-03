@@ -32,6 +32,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 from candidate_runtime import archive_receipt_payload, identify_candidate  # noqa: E402
 from colab_events import EVENT_PATH, EVENT_STREAM, follow_events, log_event  # noqa: E402
+from xrf55_paired_inputs import PAIR_ARCHIVE_MEMBERS, PAIR_ARCHIVES  # noqa: E402
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
 _HEAD_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
@@ -346,6 +347,7 @@ def run_batch(
         OCTOSENSE_CANDIDATE_SHA256=candidate,
         OCTOSENSE_RESULTS_DIR=str(results_dir),
         OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
+        OCTOSENSE_BATCH_CLEAN_EXTRACTED="1" if clean_extracted else "0",
         OCTOSENSE_COLAB_RUN_MODE=run_mode or "",
         OCTOSENSE_COLAB_EPOCHS=str(epochs) if epochs is not None else "",
     )
@@ -353,6 +355,10 @@ def run_batch(
     child_env.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
     child_env.pop("PYTHONPATH", None)
     child_env.pop(EVENT_STREAM, None)
+    drive_dataset_root = Path(
+        child_env.get("OCTOSENSE_DRIVE_DATASET_ROOT", "").strip()
+        or "/content/drive/MyDrive/OctoSense/datasets"
+    )
 
     started_at = datetime.now(UTC).isoformat()
     runs_by_id: dict[str, dict[str, Any]] = dict(previous_runs)
@@ -373,9 +379,13 @@ def run_batch(
             "include_paired": include_paired,
             "run_config": run_config,
             "passed": sum(1 for v in all_runs if v.get("status") == "passed"),
-            "failed": sum(1 for v in all_runs if v.get("status") != "passed"),
+            "failed": sum(1 for v in all_runs if v.get("status") not in {"passed", "blocked"}),
+            "blocked": sum(1 for v in all_runs if v.get("status") == "blocked"),
             "selected_passed": sum(1 for v in selected_runs if v.get("status") == "passed"),
-            "selected_failed": sum(1 for v in selected_runs if v.get("status") != "passed"),
+            "selected_failed": sum(
+                1 for v in selected_runs if v.get("status") not in {"passed", "blocked"}
+            ),
+            "selected_blocked": sum(1 for v in selected_runs if v.get("status") == "blocked"),
             "runs": all_runs,
         }
 
@@ -433,21 +443,56 @@ def run_batch(
                 return None
         return payload
 
-    def _paired_receipt(ds_id: str, nb_path: Path, run_id: str | None) -> dict[str, Any] | None:
+    def _paired_receipt(
+        ds_id: str, nb_path: Path, run_id: str | None, *, allow_blocked: bool = False,
+    ) -> dict[str, Any] | None:
         path = results_dir / ds_id / "paired_summary.json"
         try:
             payload = json.loads(path.read_text())
             expected = _expected_pairs(nb_path)
             if (
-                not expected
+                not isinstance(payload, dict)
+                or not expected
                 or not run_id
-                or payload.get("status") != "completed"
                 or payload.get("run_id") != run_id
                 or payload.get("candidate_sha256") != candidate
                 or payload.get("selected_pairs") != expected
+            ):
+                return None
+            if (
+                allow_blocked
+                and ds_id == "xrf55"
+                and payload.get("status") == "blocked"
+                and payload.get("stage") == "input_preflight"
+                and isinstance(payload.get("reason"), str)
+                and payload["reason"].strip()
+                and payload.get("pairs") == {}
+            ):
+                return payload
+            if (
+                payload.get("status") != "completed"
                 or set(payload.get("pairs", {})) != set(expected)
             ):
                 return None
+            if ds_id == "xrf55":
+                source = payload.get("input_source")
+                if not isinstance(source, dict) or not isinstance(source.get("path"), str):
+                    return None
+                source_path = Path(source["path"])
+                if source.get("kind") == "archive":
+                    expected_paths = (drive_dataset_root / name for name in PAIR_ARCHIVES)
+                    if (
+                        source_path not in expected_paths
+                        or source.get("receipt")
+                        != archive_receipt_payload(source_path, list(PAIR_ARCHIVE_MEMBERS))
+                    ):
+                        return None
+                elif (
+                    source.get("kind") != "directory"
+                    or not source_path.is_dir()
+                    or not source_path.is_relative_to(drive_dataset_root)
+                ):
+                    return None
             for pair in expected:
                 protocol_path = (
                     candidate_root
@@ -522,14 +567,6 @@ def run_batch(
                         == _sha256(ds_results_dir / "paired_summary.json")
                     )
                 if reusable and ds_id != "semantic_error_detection":
-                    drive_dataset_root_env = os.environ.get(
-                        "OCTOSENSE_DRIVE_DATASET_ROOT", ""
-                    ).strip()
-                    drive_dataset_root = (
-                        Path(drive_dataset_root_env)
-                        if drive_dataset_root_env
-                        else Path("/content/drive/MyDrive/OctoSense/datasets")
-                    )
                     archive_path = drive_dataset_root / f"{ds_id}.tar.zst"
                     recorded_receipt = (
                         summary_payload.get("extract_receipt")
@@ -548,15 +585,9 @@ def run_batch(
                             == recorded_receipt
                         )
                         if reusable and paired_required and ds_id == "xrf55":
-                            # Loose publisher arrays have no archive receipt and must be rechecked.
-                            supplement = drive_dataset_root / "xrf55_preprocessed.tar.zst"
-                            paired_archive = (
-                                archive_receipt_payload(supplement, None)
-                                if supplement.is_file() else recorded_receipt
-                            )
-                            reusable = (
-                                previous["paired_summary"].get("input_archive") == paired_archive
-                            )
+                            # Loose publisher arrays lack an archive fingerprint.
+                            source = previous["paired_summary"]["input_source"]
+                            reusable = source["kind"] == "archive"
             except (OSError, ValueError, TypeError):
                 reusable = False
         if reusable:
@@ -670,7 +701,10 @@ def run_batch(
             if summary_payload is not None
             else {"missing_summary": f"No fresh valid summary JSON written under {ds_results_dir}"}
         )
-        paired_payload = _paired_receipt(ds_id, nb_path, run_id) if paired_required else None
+        paired_payload = (
+            _paired_receipt(ds_id, nb_path, run_id, allow_blocked=True) if paired_required else None
+        )
+        paired_blocked = paired_payload is not None and paired_payload["status"] == "blocked"
         if paired_required and paired_payload is None:
             missing_summary_err = {
                 "missing_paired_summary": "Paired runs have no complete receipt for this run."
@@ -679,16 +713,15 @@ def run_batch(
         module = _candidate_module(nb, candidate)
         if module is None and fatal_exc is None and err_info is None:
             fatal_exc = "Child notebook did not report the expected OctoSense runtime identity."
-        status = (
-            "passed"
-            if (
-                fatal_exc is None
-                and err_info is None
-                and summary_payload is not None
-                and (not paired_required or paired_payload is not None)
-            )
-            else "failed"
-        )
+        if (
+            fatal_exc is None
+            and err_info is None
+            and summary_payload is not None
+            and (not paired_required or paired_payload is not None)
+        ):
+            status = "blocked" if paired_blocked else "passed"
+        else:
+            status = "failed"
         entry = {
             "dataset_id": ds_id,
             "notebook": nb_name,
@@ -709,7 +742,13 @@ def run_batch(
         if paired_payload is not None:
             entry["paired_summary"] = paired_payload
             entry["paired_summary_sha256"] = _sha256(ds_results_dir / "paired_summary.json")
-        if status == "passed":
+        if ds_id == "xrf55":
+            entry["main_status"] = "passed" if summary_payload is not None else "failed"
+            entry["paired_status"] = (
+                paired_payload["status"] if paired_payload is not None
+                else "failed" if paired_required else "skipped"
+            )
+        if status in {"passed", "blocked"}:
             entry["executed_notebook_sha256"] = _sha256(out_nb_path)
             entry["summary_sha256"] = _sha256(summary_files[-1])
         runs_by_id[ds_id] = entry
@@ -735,6 +774,9 @@ def run_batch(
             )
         if status == "passed":
             print(f"  Saved to Drive: {entry['summary_file']}", flush=True)
+        elif status == "blocked":
+            print(f"  Table 1 saved to Drive: {entry['summary_file']}", flush=True)
+            print(f"  Table 2 blocked: {paired_payload['reason']}", flush=True)
         elif diagnostics_saved:
             print(f"  Diagnostics: {entry['diagnostics']}", flush=True)
         else:
@@ -821,13 +863,14 @@ def main() -> int:
             {
                 "passed": result.get("selected_passed"),
                 "failed": result.get("selected_failed"),
+                "blocked": result.get("selected_blocked"),
                 "statuses": {r["dataset_id"]: r["status"] for r in result.get("runs", [])},
             },
             indent=2,
         ),
         flush=True,
     )
-    return 0 if result.get("selected_failed", 0) == 0 else 1
+    return int(bool(result.get("selected_failed") or result.get("selected_blocked")))
 
 
 if __name__ == "__main__":
