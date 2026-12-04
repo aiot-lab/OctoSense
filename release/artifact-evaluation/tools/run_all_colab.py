@@ -250,6 +250,7 @@ def run_batch(
     include_paired: bool = False,
     run_mode: str | None = None,
     epochs: int | None = None,
+    batch_id: str | None = None,
 ) -> dict[str, Any]:
     if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full"):
         raise ValueError(f"Unknown notebook run mode: {run_mode}")
@@ -257,6 +258,9 @@ def run_batch(
         raise ValueError("Epochs must be a positive integer.")
     if run_mode == "paper_full" and epochs is not None:
         raise ValueError("Paper protocol mode uses each experiment's recorded epochs.")
+    batch_id = batch_id or uuid4().hex
+    if len(batch_id) != 32 or any(c not in _HEX64_CHARS for c in batch_id):
+        raise ValueError("Batch ID must be a lowercase UUID hex string.")
     run_config = {"run_mode": run_mode, "epochs": epochs}
     candidate_root = candidate_root.resolve()
     notebooks_dir = notebooks_dir.resolve()
@@ -372,11 +376,13 @@ def run_batch(
         selected_runs = [runs_by_id[d] for _, d in queue if d in runs_by_id]
         return {
             "started_at": started_at,
+            "batch_id": batch_id,
             "updated_at": datetime.now(UTC).isoformat(),
             "current": current,
             "candidate_sha256": candidate,
             "candidate_wheel": wheel.name if wheel else None,
             "include_paired": include_paired,
+            "selected_datasets": [ds_id for _, ds_id in queue],
             "run_config": run_config,
             "passed": sum(1 for v in all_runs if v.get("status") == "passed"),
             "failed": sum(1 for v in all_runs if v.get("status") not in {"passed", "blocked"}),
@@ -591,6 +597,10 @@ def run_batch(
             except (OSError, ValueError, TypeError):
                 reusable = False
         if reusable:
+            runs_by_id[ds_id] = dict(
+                previous, batch_started_at=started_at, batch_id=batch_id, execution_mode="reused"
+            )
+            _write_status(status_path, _build_status_payload(current=None))
             print(
                 f"[{pos}/{len(queue)}] SKIP {nb_name} "
                 f"(already passed; summary={previous_summary.name})",
@@ -604,6 +614,9 @@ def run_batch(
                 "dataset_id": ds_id,
                 "notebook": nb_name,
                 "status": "missing_notebook",
+                "batch_id": batch_id,
+                "batch_started_at": started_at,
+                "execution_mode": "fresh",
                 "error": f"Notebook not found: {nb_path}",
             }
             runs_by_id[ds_id] = entry
@@ -623,6 +636,9 @@ def run_batch(
             "dataset_id": ds_id,
             "notebook": nb_name,
             "status": "running",
+            "batch_id": batch_id,
+            "batch_started_at": started_at,
+            "execution_mode": "fresh",
             "started_at": datetime.now(UTC).isoformat(),
             "run_id": run_id,
             "run_config": run_config,
@@ -728,6 +744,9 @@ def run_batch(
             "run_id": run_id,
             "source_notebook_sha256": source_notebook_sha256,
             "status": status,
+            "batch_id": batch_id,
+            "batch_started_at": started_at,
+            "execution_mode": "fresh",
             "elapsed_sec": elapsed,
             "finished_at": datetime.now(UTC).isoformat(),
             "executed_notebook": str(out_nb_path),
@@ -787,7 +806,12 @@ def run_batch(
             )
 
         if clean_extracted:
-            for local_dir in (Path("/content/datasets") / ds_id, local_output):
+            # HuPR streams into session-owned staging under local_output; its legacy
+            # dataset directory may contain user-provided captures from another run.
+            cleanup_dirs = (local_output,) if ds_id == "hupr" else (
+                Path("/content/datasets") / ds_id, local_output,
+            )
+            for local_dir in cleanup_dirs:
                 if not local_dir.exists() or (local_dir == local_output and not diagnostics_saved):
                     continue
                 try:
@@ -838,6 +862,7 @@ def main() -> int:
     parser.add_argument("--keep-extracted", action="store_true", default=False)
     parser.add_argument("--include-error-detection", action="store_true", default=False)
     parser.add_argument("--include-paired", action="store_true", default=False)
+    parser.add_argument("--batch-id", help=argparse.SUPPRESS)
     parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full"))
     parser.add_argument(
         "--epochs", type=int, help="Positive epoch budget applied to all selected training runs"
@@ -856,6 +881,7 @@ def main() -> int:
         include_paired=args.include_paired,
         run_mode=args.run_mode,
         epochs=args.epochs,
+        batch_id=args.batch_id,
     )
     print("\n=== BATCH SUMMARY ===", flush=True)
     print(

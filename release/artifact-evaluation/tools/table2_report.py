@@ -1,0 +1,363 @@
+"""Render current-batch Table 2 evidence without training or scanning old reports."""
+
+import hashlib
+import html
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+
+def render_table2_report(
+    repo, results, candidate, selected_datasets, run_config, paired=True, *, batch_id
+):
+    """Return (HTML, rows) from the current batch index and validated arm receipts."""
+    repo, results = Path(repo).resolve(), Path(results).resolve()
+    ae = repo / "release/artifact-evaluation"
+
+    def load_module(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    compare = load_module("_table2_compare", ae / "compare_pairs.py")
+    harness = load_module("_ae_compare_harness", ae / "pairs/_neutral/harness.py")
+    counter = load_module("_ae_compare_count_lloc", ae / "tools/count_lloc.py")
+    runtime = load_module("_table2_runtime", ae / "tools/candidate_runtime.py")
+    if runtime.identify_candidate(repo)[0] != candidate:
+        raise ValueError("Loaded checkout differs from the running candidate")
+    status_path = results / "batch_run_status.json"
+    snapshot = status_path.read_bytes()
+    status = json.loads(snapshot)
+    if not batch_id or status.get("batch_id") != batch_id:
+        raise ValueError("Batch status belongs to a different launcher invocation")
+    if status.get("candidate_sha256") != candidate or status.get("run_config") != run_config:
+        raise ValueError("Batch candidate or training budget differs from this notebook")
+    if status.get("include_paired") != paired:
+        raise ValueError("Table 2 selection differs from the running batch")
+    requested = set(
+        selected_datasets.split() if isinstance(selected_datasets, str) else selected_datasets or []
+    )
+    runner = load_module("_table2_batch_runner", ae / "tools/run_all_colab.py")
+    aliases = dict((*runner.ORDERED_NOTEBOOKS, runner.ERROR_DETECTION_NOTEBOOK))
+    requested = {aliases.get(item, item) for item in requested}
+    selected = set(status["selected_datasets"])
+    expected = requested or set(aliases.values())
+    if selected - {"semantic_error_detection"} != expected - {"semantic_error_detection"}:
+        raise ValueError("Batch selected datasets differ from this notebook")
+    runs = {item["dataset_id"]: item for item in status["runs"]}
+    protocols = {key: harness.load_protocol(key)[0] for key in harness.list_protocol_keys()}
+    paper_order = (
+        "widar3_stfnet",
+        "widar3_rfnet",
+        "widar3_units",
+        "widargait_stfnet",
+        "widargait_rfnet",
+        "widargait_units",
+        "mmfi_wifi_resnet18",
+        "xrf55_wifi_resnet18",
+        "octonet_mmwave_resnet18",
+        "hupr_resnet18",
+        "hupr_stfnet",
+        "hupr_rfnet",
+        "hupr_units",
+    )
+    if tuple(protocols) != paper_order:
+        raise ValueError("Protocol inventory/order differs from the 13-row paper preview")
+    rows, receipts = {}, {}
+    arms = ("without_octosense", "with_octosense")
+
+    def read_json(path):
+        content = path.read_bytes()
+        return json.loads(content), hashlib.sha256(content).hexdigest(), content
+
+    with tempfile.TemporaryDirectory(prefix="octosense-table2-report-") as temporary:
+        temporary = Path(temporary)
+        for key, protocol in protocols.items():
+            ds = protocol["dataset"]
+            row = {"status": "Not selected", "details": "", "arms": {}, "valid_pair": False}
+            rows[key] = row
+            if ds not in selected:
+                continue
+            if not paired:
+                row["status"] = "Table 2 disabled"
+                continue
+            entry = runs.get(ds)
+            row["status"] = "Pending"
+            if not entry:
+                continue
+            row["status"] = entry["status"].capitalize()
+            if (
+                entry.get("batch_id") != batch_id
+                or entry.get("batch_started_at") != status["started_at"]
+                or entry.get("execution_mode") not in {"fresh", "reused"}
+            ):
+                row.update(
+                    status="Previous run",
+                    details="Receipt has no validated execution/reuse marker for this batch",
+                )
+                continue
+            if entry["status"] == "missing_notebook":
+                row.update(
+                    status="Missing notebook", details=str(entry.get("error", "Notebook missing"))
+                )
+                continue
+            try:
+                if entry.get("run_config") != run_config or not entry.get("run_id"):
+                    raise ValueError("Dataset run identity or budget is missing")
+                notebook = (ae / "colab" / entry["notebook"]).resolve()
+                if (
+                    notebook.parent != (ae / "colab").resolve()
+                    or notebook.stem.split("_", 1)[-1] != ds
+                ):
+                    raise ValueError("Notebook source ID differs from the selected dataset")
+                if entry["status"] != "running":
+                    if hashlib.sha256(notebook.read_bytes()).hexdigest() != entry.get(
+                        "source_notebook_sha256"
+                    ):
+                        raise ValueError("Dataset source notebook changed")
+                pair_path = results / ds / "paired_summary.json"
+                if not pair_path.exists():
+                    row["details"] = "Waiting for Table 2 receipts"
+                    continue
+                summary, summary_sha, _ = read_json(pair_path)
+                if (
+                    summary.get("candidate_sha256") != candidate
+                    or summary.get("run_id") != entry["run_id"]
+                ):
+                    raise ValueError("Paired summary belongs to another run")
+                expected_keys = [k for k, p in protocols.items() if p["dataset"] == ds]
+                if set(summary.get("selected_pairs", [])) != set(expected_keys):
+                    raise ValueError("Paired selection differs from the dataset protocol")
+                if entry["status"] == "passed" and (
+                    summary.get("status") != "completed" or not entry.get("paired_summary_sha256")
+                ):
+                    raise ValueError("Passed dataset lacks a bound completed paired summary")
+                if entry.get("paired_summary_sha256"):
+                    if summary_sha != entry["paired_summary_sha256"] or summary != entry.get(
+                        "paired_summary"
+                    ):
+                        raise ValueError("Paired summary differs from the final batch index")
+                if summary.get("status") == "blocked":
+                    row.update(status="Blocked", details=summary.get("reason", "Input unavailable"))
+                    continue
+                record = summary.get("pairs", {}).get(key, {})
+                if not record:
+                    row["status"] = (
+                        "Missing pair" if summary.get("status") == "completed" else row["status"]
+                    )
+                    row["details"] = "No indexed arm receipts for this pair"
+                for arm in arms:
+                    if arm not in record:
+                        continue
+                    try:
+                        index = record[arm]
+                        expected = (
+                            results / ds / "paired_ae" / entry["run_id"] / key / arm / "result.json"
+                        ).resolve()
+                        path = Path(index["result_file"]).resolve()
+                        if path != expected or not path.is_relative_to(results):
+                            raise ValueError("Arm result path escapes this indexed run")
+                        payload, digest, content = read_json(path)
+                        expected_epochs = run_config["epochs"] or protocol["epochs"]
+                        if index.get("sha256") != digest or index.get("status") != "completed":
+                            raise ValueError("Arm digest or completion status is invalid")
+                        if payload.get("epochs") != expected_epochs or payload.get(
+                            "batch_size"
+                        ) != index.get("batch_size"):
+                            raise ValueError(
+                                "Arm epochs or batch differs from its indexed settings"
+                            )
+                        if (
+                            payload.get("actual_epochs_completed") != expected_epochs
+                            or index.get("observed_epochs") != expected_epochs
+                        ):
+                            raise ValueError("Arm did not complete the requested epoch budget")
+                        errors = compare.receipt_errors(
+                            payload, protocol, harness.load_protocol(key)[1], arm
+                        )
+                        if errors:
+                            raise ValueError("Invalid arm receipt " + ", ".join(errors))
+                        if any(
+                            not compare._is_finite_number(payload.get(f)) or payload[f] < 0
+                            for f in ("first_batch_sec", "mean_epoch_sec", "peak_memory_gb")
+                        ):
+                            raise ValueError("Missing or invalid CUDA timing/memory measurements")
+                        row["arms"][arm] = payload
+                        target = temporary / key / arm / "result.json"
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(content)
+                    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+                        row["status"] = "Unverified"
+                        row["details"] += f"{arm}: {error}; "
+                if row["arms"]:
+                    row["status"] = "One arm complete" if len(row["arms"]) == 1 else "Checking pair"
+                if entry["status"] == "failed":
+                    row["details"] += "Dataset failed; verified arm results retained"
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+                row.update(status="Unverified", details=str(error), arms={})
+                for arm in arms:
+                    (temporary / key / arm / "result.json").unlink(missing_ok=True)
+        measured = compare.build_comparison_summary(temporary)
+        for item in measured["pairs"]:
+            key = item["pair_key"]
+            receipts[key] = item
+            if len(rows[key]["arms"]) == 2:
+                valid = item["status"] == "completed"
+                rows[key]["valid_pair"] = valid
+                entry = runs[protocols[key]["dataset"]]
+                finalized = entry["status"] == "passed" and bool(entry.get("paired_summary_sha256"))
+                rows[key]["status"] = (
+                    (
+                        (
+                            "Reused · verified"
+                            if entry.get("execution_mode") == "reused"
+                            else "Completed"
+                        )
+                        if finalized
+                        else "Pair verified · dataset " + entry["status"]
+                    )
+                    if valid
+                    else "Pair mismatch"
+                )
+                if item.get("receipt_errors"):
+                    rows[key]["details"] = json.dumps(item["receipt_errors"])
+    if snapshot != status_path.read_bytes():
+        raise RuntimeError("Batch status advanced while reading; rerun this summary cell")
+
+    def number(value):
+        return "—" if value is None else f"{value:.2f}"
+
+    def group(left, right, valid=True, integer=False):
+        delta = None if not valid or left is None or right is None else right - left
+        format_value = (
+            (lambda value: "—" if value is None else str(int(value))) if integer else number
+        )
+        difference = "—" if delta is None else f"{delta:+.2f}"
+        if integer and delta is not None:
+            difference = f"{int(delta):+d}" + (f" ({100 * delta / left:+.2f}%)" if left else "")
+        values = (format_value(left), format_value(right), difference)
+        return "".join(f"<td>{html.escape(v)}</td>" for v in values)
+
+    def text_cell(value):
+        return "<td>" + html.escape(str(value)) + "</td>"
+
+    heading = (
+        "<tr><th rowspan='2'>Dataset</th><th rowspan='2'>Task</th>"
+        "<th rowspan='2'>Model</th><th rowspan='2'>Status</th>"
+    )
+    for label in (
+        "First batch (s)",
+        "Mean epoch (s)",
+        "Peak allocated CUDA (GiB)",
+        "LLOC (static source count)",
+    ):
+        heading += f"<th colspan='3'>{label}</th>"
+    heading += "</tr><tr>" + "<th>w/o</th><th>w/</th><th>Δ</th>" * 4 + "</tr>"
+    body, task_rows, detail_rows = [], [], []
+    datasets = {
+        "widar3": ("Widar3.0", "Gesture"),
+        "widargait": ("WiFi Gait", "Gait"),
+        "mmfi": ("MM-Fi", "HAR"),
+        "xrf55": ("XRF55", "HAR"),
+        "octonet": ("OctoNet", "HAR"),
+        "hupr": ("HuPR", "Pose"),
+    }
+    models = {"stfnet": "STFNet", "rfnet": "RFNet", "units": "UniTS", "resnet18": "ResNet18"}
+    for key, protocol in protocols.items():
+        row, item = rows[key], receipts[key]
+        left, right = [row["arms"].get(arm, {}) for arm in arms]
+        lloc = item["lloc"]
+        dataset, task = datasets[protocol["dataset"]]
+        cells = "".join(
+            text_cell(x) for x in (dataset, task, models[key.rsplit("_", 1)[1]], row["status"])
+        )
+        for field in ("first_batch_sec", "mean_epoch_sec", "peak_memory_gb"):
+            cells += group(left.get(field), right.get(field), valid=row["valid_pair"])
+        cells += group(
+            lloc.get("repro_wo"), lloc.get("repro_w"), valid=row["valid_pair"], integer=True
+        )
+        body.append("<tr>" + cells + "</tr>")
+        metric = protocol["primary_metric"]
+        scale = 100 if metric == "accuracy" else 1
+        values = [p.get("primary_metric_value") for p in (left, right)]
+        values = [None if v is None else v * scale for v in values]
+        unit = (
+            "Accuracy (%) · Δ percentage points"
+            if metric == "accuracy"
+            else "MPJPE (protocol coordinate units)"
+        )
+        task_rows.append(
+            "<tr>"
+            + text_cell(key)
+            + text_cell(unit)
+            + group(*values, valid=row["valid_pair"])
+            + "</tr>"
+        )
+        for arm, payload in row["arms"].items():
+            qualification = (
+                "Full epoch budget; pair checks above"
+                if payload["epochs"] == protocol["epochs"]
+                else "Short-budget functional comparison"
+            )
+            detail_rows.append(
+                "<tr>"
+                + "".join(
+                    text_cell(x)
+                    for x in (
+                        key,
+                        arm,
+                        f"{payload['actual_epochs_completed']}/{protocol['epochs']}",
+                        payload["batch_size"],
+                        payload.get("hardware", {}).get("gpu_name", "Unrecorded"),
+                        json.dumps(payload["sample_counts"]),
+                        qualification,
+                    )
+                )
+                + "</tr>"
+            )
+        if row["details"]:
+            detail_rows.append(
+                "<tr>" + text_cell(key) + f"<td colspan='6'>{html.escape(row['details'])}</td></tr>"
+            )
+    complete = sum(row["status"] in {"Completed", "Reused · verified"} for row in rows.values())
+    verified = sum(row["valid_pair"] for row in rows.values())
+    budget = run_config["epochs"] or "per-protocol"
+    style = (
+        "<style>.ae-table2 table{border-collapse:collapse;font-size:13px}"
+        ".ae-table2 td,.ae-table2 th{padding:6px 9px;border:1px solid #ddd;text-align:right}"
+        ".ae-table2 td:first-child{text-align:left}</style>"
+    )
+    output = style + "<section class='ae-table2'><h2>Table 2 — Results from this run</h2>"
+    output += (
+        f"<p>{verified}/13 pairs verified · {complete}/13 finalized · "
+        f"Epoch budget {budget} · Δ = w/ − w/o</p>"
+    )
+    output += "<p>Batch ID: <code>" + html.escape(batch_id) + "</code></p>"
+    output += (
+        "<p>Candidate SHA-256: <code>"
+        + html.escape(candidate)
+        + "</code>. Current-batch evidence; short runs establish functionality only. "
+        "Reused rows are explicitly marked.</p>"
+    )
+    output += "<div style='overflow:auto'><table>" + heading + "".join(body) + "</table></div>"
+    output += (
+        "<h3>Paired task results</h3><table><tr><th>Pair</th><th>Metric</th>"
+        "<th>w/o</th><th>w/</th><th>Δ</th></tr>" + "".join(task_rows) + "</table>"
+    )
+    output += (
+        "<h3>Run settings and receipt checks</h3><table><tr><th>Pair</th><th>Arm</th>"
+        "<th>Actual / protocol epochs</th><th>Batch</th><th>GPU</th>"
+        "<th>Samples</th><th>Qualification</th></tr>" + "".join(detail_rows) + "</table>"
+    )
+    output += (
+        "<p>LLOC is a static count of the current source, "
+        "independent of experiment completion. Rule "
+        + html.escape(counter.LLOC_AST_RULE_VERSION)
+        + " · missing measurements shown as —</p>"
+    )
+    output += "</section>"
+    return output, rows
