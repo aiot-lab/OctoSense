@@ -224,6 +224,11 @@ def compare_pair_lloc(pair_key: str) -> dict[str, Any]:
             stats["included_files"] = [stats["path"], helper["path"]]
             for key in ("lloc", "loc", "physical_lloc", "ast_statement_lloc"):
                 stats[key] += helper[key]
+    if protocol["dataset"] == "widar3":
+        helper = count_arm_lloc(PAIRS_DIR / "_widar3_packet_filter.py")
+        w_stats["included_files"] = [w_stats["path"], helper["path"]]
+        for key in ("lloc", "loc", "physical_lloc", "ast_statement_lloc"):
+            w_stats[key] += helper[key]
     repro_wo = wo_stats["lloc"]
     repro_w = w_stats["lloc"]
 

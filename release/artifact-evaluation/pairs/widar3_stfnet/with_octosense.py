@@ -1,6 +1,7 @@
 """Widar3.0 Wi-Fi STFNet with OctoSense: dataset -> transform -> dataloader/model -> train."""
 
 from _neutral import harness
+from _widar3_packet_filter import Widar3PacketOrderLowpass
 
 import octosense as octo
 
@@ -22,17 +23,9 @@ initial_state_sha256 = harness.load_initial_state(
 )
 transform = T.compose(
     [
-        T.AssumeNominalRate(axis_name="time", rate_hz=1000.0),
         T.SubcarrierL1Normalize(subc_axis="subc"),
         T.AdjacentRxConjugate(rx_axis="rx"),
-        T.ButterworthFilter(
-            axis_name="time",
-            cutoff_hz=60.0,
-            sample_rate=1000.0,
-            order=6,
-            btype="low",
-            passes=2,
-        ),
+        Widar3PacketOrderLowpass(),
         T.AmplitudePhase(),
         T.CenterCropOrTailPad(axis_name="time", target_length=2560),
         T.AutoAlign(
