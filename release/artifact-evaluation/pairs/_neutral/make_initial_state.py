@@ -8,7 +8,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import sys
+import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -22,6 +25,24 @@ else:
     from . import harness
 
 REFERENCE_MODELS_DIR = harness.PAIRS_DIR / "_reference_models"
+_WEIGHT_NORM_WARNING = (
+    "`torch.nn.utils.weight_norm` is deprecated "
+    "in favor of `torch.nn.utils.parametrizations.weight_norm`."
+)
+
+
+@contextmanager
+def _cli_initialization_warnings(pair_key: str):
+    """Quiet only RFNet's initialization deprecation, respecting explicit -W options."""
+    with warnings.catch_warnings():
+        if pair_key.endswith("_rfnet") and not sys.warnoptions:
+            warnings.filterwarnings(
+                "ignore",
+                message=re.escape(_WEIGHT_NORM_WARNING) + "$",
+                category=FutureWarning,
+                module=r"torch\.nn\.utils\.weight_norm$",
+            )
+        yield
 
 
 def _load_reference_module(module_name: str) -> ModuleType:
@@ -98,7 +119,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    summary = generate_initial_state(args.pair, args.output, seed=args.seed)
+    with _cli_initialization_warnings(args.pair):
+        summary = generate_initial_state(args.pair, args.output, seed=args.seed)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
