@@ -127,20 +127,22 @@ def _read_iwl5300_csi(path: Path) -> np.ndarray:
 def _clean_and_polar_blc(csi: np.ndarray, target_len: int = 2560) -> Tensor:
     if csi.ndim != 4 or csi.shape[1:] != (30, 3, 1):
         raise ValueError(f"Widar3 raw CSI must have shape (T, 30, 3, 1), got {csi.shape}")
-    value = np.asarray(csi, dtype=np.complex128)
-    norm = np.linalg.norm(value, ord=1, axis=1)
-    value = value / norm[:, None, :, :]
-    cleaned = np.stack(
-        [value[:, :, i, :] * np.conj(value[:, :, (i + 1) % 3, :]) for i in range(3)], axis=2
+    # Preserve the raw complex64 arithmetic boundary before and after filtering.
+    value = torch.from_numpy(np.ascontiguousarray(csi, dtype=np.complex64))
+    value = torch.nn.functional.normalize(
+        value, p=1.0, dim=1, eps=torch.finfo(value.real.dtype).eps
     )
-    low_a, low_b = butter(6, 60 / 500.0, "low")
-    for sub in range(30):
-        for rx in range(3):
-            cleaned[:, sub, rx, 0] = filtfilt(low_a, low_b, cleaned[:, sub, rx, 0])
-            cleaned[:, sub, rx, 0] = filtfilt(low_a, low_b, cleaned[:, sub, rx, 0])
-    frames = cleaned.shape[0]
+    receivers = value.movedim(2, -1)
+    cleaned = (receivers * torch.roll(receivers.conj(), shifts=-1, dims=-1))
+    cleaned = cleaned.movedim(-1, 2).contiguous()
+    low_b, low_a = butter(6, 0.12, "low")
+    filtered = np.asarray(cleaned.numpy(), dtype=np.complex128)
+    for _ in range(2):
+        filtered = filtfilt(low_b, low_a, filtered, axis=0)
+    tensor = torch.as_tensor(np.ascontiguousarray(filtered), dtype=torch.complex64)
+    frames = tensor.shape[0]
     padded_frames = max(frames, target_len)
-    tensor = torch.tensor(cleaned).view(frames, 30, 3)
+    tensor = tensor.view(frames, 30, 3)
     polar = torch.cat((torch.abs(tensor), torch.angle(tensor)), dim=-1)
     padded = torch.zeros(padded_frames, 30, 6)
     padded[:frames] = polar
