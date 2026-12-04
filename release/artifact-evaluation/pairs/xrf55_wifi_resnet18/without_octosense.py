@@ -15,6 +15,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler, Subset
 
 from _neutral import harness
+from _neutral.t4_subset import subset_reference, reference_source_files
 from _reference_models.xrf55_resnet1d import build_xrf55_resnet1d
 
 _STEM_RE = re.compile(r"(\d+)_(\d+)_(\d+)")
@@ -44,12 +45,14 @@ def _discover_records(root: Path, num_classes: int) -> list[tuple[str, str, int,
 
 
 def _wifi_tensor(raw: object, expected_shape: tuple[int, int]) -> Tensor:
-    array = np.asarray(raw, dtype=np.float32)
+    array = np.asarray(raw)
+    if array.dtype.kind not in "fc":
+        raise ValueError(f"XRF55 DML WiFi requires floating or complex values, got {array.dtype}")
     if array.shape != expected_shape:
         raise ValueError(f"XRF55 DML WiFi requires {expected_shape}, got {array.shape}")
     if not np.isfinite(array).all():
         raise ValueError("XRF55 DML WiFi contains non-finite source values")
-    return torch.from_numpy(np.ascontiguousarray(array))
+    return torch.from_numpy(np.ascontiguousarray(array.real, dtype=np.float32))
 
 
 class XRF55WiFiDataset(Dataset[tuple[Tensor, int]]):
@@ -90,7 +93,8 @@ def load_xrf55_splits(
     split_ids = {
         name: [records[i][0] for i in idxs] for name, idxs in split_indices.items()
     }
-    return split_datasets, split_ids
+    labels = {name: [records[i][2] for i in idxs] for name, idxs in split_indices.items()}
+    return subset_reference(split_datasets, split_ids, labels, "xrf55", int(split_cfg["seed"]))
 
 
 def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[float, int]:
@@ -115,7 +119,7 @@ split_datasets, split_ids = load_xrf55_splits(
     args.dataset_path, cfg["split"], cfg["input_shape"]
 )
 if args.input_manifest:
-    files = [args.dataset_path / row[1] for row in split_datasets["train"].dataset.records]
+    files = reference_source_files(split_datasets, args.dataset_path, "xrf55")
     harness.write_input_manifest(args.input_manifest, args.dataset_path, files, split_ids)
     raise SystemExit(0)
 loaders: dict[str, DataLoader] = {}

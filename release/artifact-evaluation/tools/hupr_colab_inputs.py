@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -14,7 +15,9 @@ _PAIRS = Path(__file__).resolve().parents[1] / "pairs"
 if str(_PAIRS) not in sys.path:
     sys.path.insert(0, str(_PAIRS))
 from _hupr_octosense import PreparedHuPR  # noqa: E402
-from _neutral.hupr_captures import iter_hupr_captures  # noqa: E402
+from _neutral.hupr_captures import (  # noqa: E402
+    CAPTURE_CACHE_ENV, archive_identity, iter_hupr_captures, shared_capture_paths,
+)
 
 
 class _RawFrames(PreparedHuPR):
@@ -49,6 +52,114 @@ class HuPRCache:
         self.directory.cleanup()
 
 
+class HuPRCaptureCache:
+    """Own original capture copies for main plus all paired arms in this session."""
+
+    def __init__(self, parent):
+        self.directory = tempfile.TemporaryDirectory(prefix="hupr-shared-captures-", dir=parent)
+        self.path = Path(self.directory.name)
+
+    def close(self):
+        if os.environ.get(CAPTURE_CACHE_ENV) == str(self.path):
+            os.environ.pop(CAPTURE_CACHE_ENV, None)
+        self.directory.cleanup()
+
+
+def hupr_selected_captures(root, capture_ids=None):
+    from octosense.datasets.builtin.hupr.ingest import _load_annotation_capture_index
+    selected = set(capture_ids) if capture_ids is not None else None
+    counts = {}
+    for split, captures in _load_annotation_capture_index().items():
+        annotation = Path(root) / "annotations" / f"hrnet_annot_{split}.json"
+        groups = json.loads(annotation.read_text())
+        if len(groups) != len(captures):
+            raise ValueError(f"{annotation}: annotation capture count mismatch")
+        for capture, blocks in zip(captures, groups, strict=True):
+            if blocks and (selected is None or capture in selected):
+                counts[capture] = len(blocks)
+    if not counts:
+        raise ValueError("HuPR selected annotations are empty")
+    return counts
+
+
+def ensure_hupr_capture_cache(owner, root, archive=None, **kwargs):
+    counts = hupr_selected_captures(root, kwargs.get("capture_ids"))
+    if owner is not None and shared_capture_paths(archive, counts):
+        return owner
+    if owner is not None:
+        owner.close()
+    return prepare_hupr_capture_cache(root, archive, **kwargs)
+
+
+def prepare_hupr_capture_cache(root, archive=None, *, cache_parent, capture_ids=None, emit=None):
+    """Cache original selected captures once if both capture and frame caches fit.
+
+    Return an owner or None (existing directory / bounded streaming fallback).
+    A receipt becomes visible only after a complete, checksum-verified archive pass.
+    No original input or pre-existing cache is removed.
+    """
+    root, parent = Path(root), Path(cache_parent)
+    counts = hupr_selected_captures(root, capture_ids)
+    if archive is None or all((root / "radar_maps" / f"single_{i}.pkl").is_file()
+                              for i in counts):
+        return None
+    if shared_capture_paths(archive, counts):
+        return None
+    parent.mkdir(parents=True, exist_ok=True)
+    frame_bytes = 64 * 64 * 8 * 2 * np.dtype(np.complex64).itemsize
+    frame_cache = sum(counts.values()) * frame_bytes
+    staging = max(counts.values()) * frame_bytes
+    reserve = frame_cache + staging + 1024**3
+    # Published maps and the untransformed frame cache have the same payload size.
+    # Check actual copied bytes again below, including pickle overhead.
+    if shutil.disk_usage(parent).free < frame_cache + reserve:
+        if emit:
+            emit("line", "HuPR shared captures do not fit beside the frame cache; streaming each arm with unchanged samples.")
+        return None
+    if shutil.disk_usage(tempfile.gettempdir()).free < staging + 1024**3:
+        raise OSError("HuPR temporary capture staging directory has insufficient free space")
+    source_identity = archive_identity(archive)
+    owner = HuPRCaptureCache(parent)
+    maps = owner.path / "radar_maps"
+    maps.mkdir()
+    sizes = {}
+    try:
+        with iter_hupr_captures(root, Path(archive), required_ids=counts) as captures:
+            for capture, staged in captures:
+                size = staged.stat().st_size
+                if shutil.disk_usage(parent).free < size + reserve:
+                    owner.close()
+                    if emit:
+                        emit("line", "HuPR actual capture size exceeds cache budget; using unchanged-sample streaming.")
+                    return None
+                shutil.copyfile(staged, maps / staged.name)
+                sizes[str(capture)] = size
+                if emit:
+                    emit("progress", "Caching shared HuPR captures", completed=len(sizes), total=len(counts))
+        if archive_identity(archive) != source_identity:
+            raise OSError("HuPR archive changed while preparing the shared capture cache")
+        (owner.path / "capture_receipt.json").write_text(json.dumps({
+            "source": source_identity, "sizes": sizes,
+        }))
+        os.environ[CAPTURE_CACHE_ENV] = str(owner.path)
+        if emit:
+            emit("line", f"HuPR shared original captures ready: {len(sizes)} captures; reused by main and both Table 2 arms.")
+        return owner
+    except BaseException:
+        owner.close()
+        raise
+
+
+def hupr_profile_capture_ids():
+    """Return the T4 capture cohort, or None for the original notebook scope."""
+    from _neutral.t4_subset import enabled, hupr_capture_ids
+    if not enabled():
+        return None
+    protocol = json.loads((_PAIRS / "_neutral/protocol/hupr_resnet18.json").read_text())
+    return sorted({capture for ids in hupr_capture_ids(protocol["split"]["file_indexes"]).values()
+                   for capture in ids})
+
+
 def prepare_hupr_dataset(root, archive=None, *, cache_parent=None, capture_ids=None, emit=None):
     """Return a normal dataset view and its cache owner; retain all selected frames.
 
@@ -68,20 +179,28 @@ def prepare_hupr_dataset(root, archive=None, *, cache_parent=None, capture_ids=N
         int(p.stem.removeprefix("single_")) for p in (root / "radar_maps").glob("single_*.pkl")
     }
     selected = set(capture_ids) if capture_ids is not None else None
+    from _neutral.t4_subset import hupr_frame_indices
+    file_indexes = _load_annotation_capture_index()
     ids = []
     capture_counts = {}
-    for split, captures in _load_annotation_capture_index().items():
+    available_split_counts = {}
+    for split, captures in file_indexes.items():
         annotation = root / "annotations" / f"hrnet_annot_{split}.json"
         groups = json.loads(annotation.read_text())
         if len(groups) != len(captures):
             raise ValueError(f"{annotation}: annotation capture count mismatch")
+        available_split_counts[split] = sum(len(blocks) for blocks in groups)
+        split_ids, split_captures = [], []
         for capture, blocks in zip(captures, groups, strict=True):
             if not blocks or (selected is not None and capture not in selected):
                 continue
             capture_counts[capture] = len(blocks)
-            ids.extend(
+            split_ids.extend(
                 f"single_{capture}/frame={int(Path(block['image']).stem)}" for block in blocks
             )
+            split_captures.extend([capture] * len(blocks))
+        positions = hupr_frame_indices(split_ids, split_captures, split, file_indexes)
+        ids.extend(split_ids[i] for i in positions)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError("HuPR selected annotations are empty or contain duplicate sample IDs")
     offsets = {sample_id: position for position, sample_id in enumerate(ids)}
@@ -104,6 +223,7 @@ def prepare_hupr_dataset(root, archive=None, *, cache_parent=None, capture_ids=N
         emit("phase", f"Preparing {len(ids):,} HuPR raw frames once ({needed / 1024**3:.2f} GiB)")
     use_local = archive is None or set(capture_counts) <= available
     owner = HuPRCache(parent)
+    owner.available_split_counts = available_split_counts
     values = None
     try:
         path = Path(owner.directory.name) / "raw_frames.npy"
@@ -116,6 +236,8 @@ def prepare_hupr_dataset(root, archive=None, *, cache_parent=None, capture_ids=N
             for capture, staged in captures:
                 source = HuPRRadarMapPoseDataset(staged.parent.parent, cache_captures=1)
                 for index, row in enumerate(source.metadata_rows()):
+                    if row["sample_id"] not in offsets:
+                        continue
                     position = offsets[row["sample_id"]]
                     if targets[position] is not None:
                         raise ValueError(f"Duplicate HuPR sample {row['sample_id']}")

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from _neutral.hupr_captures import iter_hupr_captures
+from _neutral.t4_subset import hupr_frame_indices
 
 import octosense as octo
 from octosense.datasets.api import dataset as dataset_namespace
@@ -50,6 +51,12 @@ def prepare_splits(root, split_cfg, transform, shape, cache_dir, archive=None):
             for capture, blocks in zip(captures, groups, strict=True)
             for block in blocks
         ]
+        positions = hupr_frame_indices(
+            [row["sample_id"] for row in rows[name]],
+            [row["scene_id"] for row in rows[name]], name, file_indexes,
+            int(split_cfg["seed"]),
+        )
+        rows[name] = [rows[name][i] for i in positions]
         offsets[name] = {row["sample_id"]: i for i, row in enumerate(rows[name])}
         if len(offsets[name]) != len(rows[name]) or not rows[name]:
             raise ValueError(f"HuPR {name} contains duplicated or empty sample identities")
@@ -84,6 +91,8 @@ def prepare_splits(root, split_cfg, transform, shape, cache_dir, archive=None):
             )
             name = roles[capture]
             for index, row in enumerate(dataset.metadata_rows()):
+                if row["sample_id"] not in offsets[name]:
+                    continue
                 position = offsets[name][row["sample_id"]]
                 if targets[name][position] is not None:
                     raise ValueError(f"Duplicate HuPR sample {row['sample_id']}")

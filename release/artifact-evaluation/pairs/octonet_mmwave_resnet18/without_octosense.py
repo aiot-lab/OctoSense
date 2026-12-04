@@ -19,6 +19,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler, Subset
 
 from _neutral import harness
+from _neutral.t4_subset import subset_reference
 from _reference_models.resnet18 import build_resnet18
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H.%M.%S.%f"
@@ -132,11 +133,28 @@ class OctoNetMMWaveDataset(Dataset[tuple[Tensor, int]]):
         for ts, frame in _load_pickle_records(self.root / rel_path):
             if not (start <= _parse_timestamp(ts) < end):
                 continue
-            if not isinstance(frame, dict) or not all(
-                key in frame for key in ("x", "y", "z", "velocity")
-            ):
+            if frame is None:
                 frames.append(np.zeros((0, 4), dtype=np.float32))
                 continue
+            if not isinstance(frame, dict):
+                raise ValueError("OctoNet mmWave frame data must be a dict or None")
+            keys = ("x", "y", "z", "velocity")
+            present = [key for key in keys if key in frame]
+            if not present:
+                raw_count = frame.get("numObj", 0)
+                if isinstance(raw_count, bool):
+                    raise ValueError(f"OctoNet mmWave frame has invalid numObj={raw_count!r}")
+                try:
+                    count = 0 if raw_count is None else int(raw_count)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"OctoNet mmWave frame has invalid numObj={raw_count!r}") from exc
+                if count != 0:
+                    raise ValueError("OctoNet mmWave frame declares objects without coordinate keys")
+                frames.append(np.zeros((0, 4), dtype=np.float32))
+                continue
+            if len(present) != len(keys):
+                missing = [key for key in keys if key not in frame]
+                raise ValueError(f"OctoNet mmWave frame has partial coordinate keys; missing {missing}")
             components = [np.asarray(frame[key]) for key in ("x", "y", "z", "velocity")]
             lengths = [len(arr) for arr in components]
             if len(set(lengths)) != 1:
@@ -203,7 +221,8 @@ def load_octonet_splits(
     split_ids = {
         name: [full_ds.sample_id(i) for i in idxs] for name, idxs in split_indices.items()
     }
-    return split_datasets, split_ids
+    labels = {name: [full_ds.label_mapping[str(full_ds.samples[i]["activity"])] for i in idxs] for name, idxs in split_indices.items()}
+    return subset_reference(split_datasets, split_ids, labels, "octonet", int(split_cfg["seed"]))
 
 
 def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[float, float, int]:

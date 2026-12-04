@@ -1,6 +1,8 @@
 """Stage one published HuPR capture at a time for either paired experiment."""
 
 import re
+import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -8,6 +10,37 @@ import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+
+
+CAPTURE_CACHE_ENV = "OCTOSENSE_HUPR_CAPTURE_CACHE"
+
+
+def archive_identity(archive):
+    path = Path(archive).resolve()
+    stat = path.stat()
+    return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def shared_capture_paths(archive, required):
+    """Use only a complete, source-bound cache published by the notebook owner."""
+    location = os.environ.get(CAPTURE_CACHE_ENV)
+    if not location or archive is None or required is None:
+        return {}
+    root = Path(location)
+    try:
+        receipt = json.loads((root / "capture_receipt.json").read_text())
+        if receipt.get("source") != archive_identity(archive):
+            return {}
+        paths = {int(key): root / "radar_maps" / f"single_{int(key)}.pkl"
+                 for key in receipt["sizes"]}
+        if not set(required) <= paths.keys():
+            return {}
+        if any(not path.is_file() or path.stat().st_size != receipt["sizes"][str(key)]
+               for key, path in paths.items()):
+            return {}
+        return paths
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
 
 
 @contextmanager
@@ -38,6 +71,9 @@ def iter_hupr_captures(
             for path in (dataset_root / "radar_maps").glob("single_*.pkl")
             if (match := pattern.fullmatch(path.name)) and path.is_file()
         }
+
+        if required is not None and not required <= local.keys():
+            local = shared_capture_paths(archive, required) or local
 
         def captures() -> Iterator[tuple[int, Path]]:
             if archive is None or (required is not None and required <= local.keys()):
@@ -71,6 +107,11 @@ def iter_hupr_captures(
                                 raise ValueError(f"Duplicate HuPR radar map: {name.name}")
                             seen.add(capture)
                             staged = staging_path(capture, name.name)
+                            if shutil.disk_usage(staged.parent).free < member.size + 1024**3:
+                                raise OSError(
+                                    f"HuPR capture {capture} needs {member.size} bytes plus "
+                                    "1 GiB staging reserve; insufficient temporary disk space"
+                                )
                             with tar.extractfile(member) as source, staged.open("wb") as output:
                                 shutil.copyfileobj(source, output, length=1024**2)
                             yield capture, staged

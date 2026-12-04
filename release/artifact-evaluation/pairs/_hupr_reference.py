@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from _neutral.hupr_captures import iter_hupr_captures
+from _neutral.t4_subset import hupr_frame_indices
 from torch import Tensor
 from torch.utils.data import Dataset
 
@@ -46,6 +47,11 @@ def load_hupr_splits(root, split_cfg, cache_dir, shape, formatter, archive=None)
             for capture, blocks in zip(captures, groups, strict=True)
             for block in blocks
         ]
+        positions = hupr_frame_indices(
+            [row[3] for row in records[name]], [row[0] for row in records[name]],
+            name, file_indexes, int(split_cfg["seed"]),
+        )
+        records[name] = [records[name][i] for i in positions]
         offsets[name] = {(row[0], row[1]): i for i, row in enumerate(records[name])}
         if len(offsets[name]) != len(records[name]) or not records[name]:
             raise ValueError(f"HuPR {name} contains duplicated or empty sample identities")

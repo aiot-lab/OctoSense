@@ -29,7 +29,8 @@ def render_table2_report(
     runtime = load_module("_table2_runtime", ae / "tools/candidate_runtime.py")
     if runtime.identify_candidate(repo)[0] != candidate:
         raise ValueError("Loaded checkout differs from the running candidate")
-    status_path = results / "batch_run_status.json"
+    storage = load_module("_table2_storage", ae / "tools/colab_storage.py")
+    status_path = storage.indexed_path(results, "batches", batch_id, "batch_run_status.json")
     snapshot = status_path.read_bytes()
     status = json.loads(snapshot)
     if not batch_id or status.get("batch_id") != batch_id:
@@ -78,7 +79,7 @@ def render_table2_report(
         temporary = Path(temporary)
         for key, protocol in protocols.items():
             ds = protocol["dataset"]
-            row = {"status": "Not selected", "details": "", "arms": {}, "valid_pair": False}
+            row = {"status": "Not selected", "details": "", "arms": {}, "provenance": {}, "valid_pair": False}
             rows[key] = row
             if ds not in selected:
                 continue
@@ -119,7 +120,7 @@ def render_table2_report(
                         "source_notebook_sha256"
                     ):
                         raise ValueError("Dataset source notebook changed")
-                pair_path = results / ds / "paired_summary.json"
+                pair_path = storage.indexed_path(results / ds, "paired_ae", entry["run_id"], "paired_summary.json")
                 if not pair_path.exists():
                     row["details"] = "Waiting for Table 2 receipts"
                     continue
@@ -141,11 +142,11 @@ def render_table2_report(
                         "paired_summary"
                     ):
                         raise ValueError("Paired summary differs from the final batch index")
-                if summary.get("status") == "blocked":
-                    row.update(status="Blocked", details=summary.get("reason", "Input unavailable"))
-                    continue
+                pair_blocked = summary.get("status") == "blocked" and (not summary.get("blocked_pairs") or key in summary["blocked_pairs"])
+                if pair_blocked:
+                    row.update(status="Blocked", details=summary.get("blocked_pairs", {}).get(key) or summary.get("reason", "Input unavailable"))
                 record = summary.get("pairs", {}).get(key, {})
-                if not record:
+                if not record and not pair_blocked:
                     row["status"] = (
                         "Missing pair" if summary.get("status") == "completed" else row["status"]
                     )
@@ -171,11 +172,16 @@ def render_table2_report(
                             raise ValueError(
                                 "Arm epochs or batch differs from its indexed settings"
                             )
+                        observed = payload.get("actual_epochs_completed")
                         if (
-                            payload.get("actual_epochs_completed") != expected_epochs
-                            or index.get("observed_epochs") != expected_epochs
+                            type(observed) is not int or not 0 < observed <= expected_epochs
+                            or index.get("observed_epochs") != observed
+                            or (
+                                observed < expected_epochs
+                                and (payload.get("termination_reason") != "early_stopping" or not protocol.get("early_stopping"))
+                            )
                         ):
-                            raise ValueError("Arm did not complete the requested epoch budget")
+                            raise ValueError("Arm has an invalid epoch completion record")
                         errors = compare.receipt_errors(
                             payload, protocol, harness.load_protocol(key)[1], arm
                         )
@@ -187,6 +193,10 @@ def render_table2_report(
                         ):
                             raise ValueError("Missing or invalid CUDA timing/memory measurements")
                         row["arms"][arm] = payload
+                        row["provenance"][arm] = {
+                            "execution_mode": index.get("execution_mode", entry["execution_mode"]),
+                            "source_run_id": index.get("source_run_id") or entry["run_id"],
+                        }
                         target = temporary / key / arm / "result.json"
                         target.parent.mkdir(parents=True)
                         target.write_bytes(content)
@@ -194,7 +204,8 @@ def render_table2_report(
                         row["status"] = "Unverified"
                         row["details"] += f"{arm}: {error}; "
                 if row["arms"]:
-                    row["status"] = "One arm complete" if len(row["arms"]) == 1 else "Checking pair"
+                    row["status"] = ("Blocked · one arm complete" if pair_blocked and len(row["arms"]) == 1
+                                     else "One arm complete" if len(row["arms"]) == 1 else "Checking pair")
                 if entry["status"] == "failed":
                     row["details"] += "Dataset failed; verified arm results retained"
             except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
@@ -210,13 +221,13 @@ def render_table2_report(
                 rows[key]["valid_pair"] = valid
                 entry = runs[protocols[key]["dataset"]]
                 finalized = entry["status"] == "passed" and bool(entry.get("paired_summary_sha256"))
+                reused_arms = sum(p["execution_mode"] == "reused" for p in rows[key]["provenance"].values())
+                completed_status = "Reused · verified" if reused_arms == 2 or entry.get("execution_mode") == "reused" else (
+                    "Completed · mixed reuse" if reused_arms else "Completed"
+                )
                 rows[key]["status"] = (
                     (
-                        (
-                            "Reused · verified"
-                            if entry.get("execution_mode") == "reused"
-                            else "Completed"
-                        )
+                        completed_status
                         if finalized
                         else "Pair verified · dataset " + entry["status"]
                     )
@@ -294,14 +305,15 @@ def render_table2_report(
             "<tr>"
             + text_cell(key)
             + text_cell(unit)
+            + text_cell(protocol["primary_metric_split"])
             + group(*values, valid=row["valid_pair"])
             + "</tr>"
         )
         for arm, payload in row["arms"].items():
+            provenance = row["provenance"][arm]
             qualification = (
-                "Full epoch budget; pair checks above"
-                if payload["epochs"] == protocol["epochs"]
-                else "Short-budget functional comparison"
+                f"{provenance['execution_mode']} · source run {provenance['source_run_id']} · "
+                f"{payload.get('termination_reason', 'epoch_budget')}"
             )
             detail_rows.append(
                 "<tr>"
@@ -314,6 +326,11 @@ def render_table2_report(
                         payload["batch_size"],
                         payload.get("hardware", {}).get("gpu_name", "Unrecorded"),
                         json.dumps(payload["sample_counts"]),
+                        f"{payload.get('metrics', {}).get(protocol['primary_metric_split'] + '_count', 'Unrecorded')} "
+                        + ("joints" if metric == "mpjpe" else "samples")
+                        + f" evaluated / {payload['sample_counts'].get(protocol['primary_metric_split'], 'Unrecorded')} "
+                        + ("frames" if metric == "mpjpe" else "samples")
+                        + f" in {protocol['primary_metric_split']}",
                         qualification,
                     )
                 )
@@ -321,9 +338,9 @@ def render_table2_report(
             )
         if row["details"]:
             detail_rows.append(
-                "<tr>" + text_cell(key) + f"<td colspan='6'>{html.escape(row['details'])}</td></tr>"
+                "<tr>" + text_cell(key) + f"<td colspan='7'>{html.escape(row['details'])}</td></tr>"
             )
-    complete = sum(row["status"] in {"Completed", "Reused · verified"} for row in rows.values())
+    complete = sum(row["status"] in {"Completed", "Completed · mixed reuse", "Reused · verified"} for row in rows.values())
     verified = sum(row["valid_pair"] for row in rows.values())
     budget = run_config["epochs"] or "per-protocol"
     style = (
@@ -340,18 +357,18 @@ def render_table2_report(
     output += (
         "<p>Candidate SHA-256: <code>"
         + html.escape(candidate)
-        + "</code>. Current-batch evidence; short runs establish functionality only. "
+        + "</code>. Recorded inputs, settings, and execution sources are shown below. "
         "Reused rows are explicitly marked.</p>"
     )
     output += "<div style='overflow:auto'><table>" + heading + "".join(body) + "</table></div>"
     output += (
-        "<h3>Paired task results</h3><table><tr><th>Pair</th><th>Metric</th>"
+        "<h3>Paired task results</h3><table><tr><th>Pair</th><th>Metric</th><th>Split</th>"
         "<th>w/o</th><th>w/</th><th>Δ</th></tr>" + "".join(task_rows) + "</table>"
     )
     output += (
         "<h3>Run settings and receipt checks</h3><table><tr><th>Pair</th><th>Arm</th>"
         "<th>Actual / protocol epochs</th><th>Batch</th><th>GPU</th>"
-        "<th>Samples</th><th>Qualification</th></tr>" + "".join(detail_rows) + "</table>"
+        "<th>Samples</th><th>Evaluation count</th><th>Qualification</th></tr>" + "".join(detail_rows) + "</table>"
     )
     output += (
         "<p>LLOC is a static count of the current source, "
@@ -360,4 +377,9 @@ def render_table2_report(
         + " · missing measurements shown as —</p>"
     )
     output += "</section>"
+    report_dir = results / "batches" / batch_id
+    storage.atomic_text(report_dir / "table2.html", output)
+    storage.atomic_json(report_dir / "table2_rows.json", rows)
+    storage.atomic_text(results / "table2.html", output)
+    storage.atomic_json(results / "table2_rows.json", rows)
     return output, rows

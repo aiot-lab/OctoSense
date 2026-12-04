@@ -14,6 +14,7 @@ import numpy as np
 import torch
 from _hupr_reference import load_hupr_splits
 from _neutral import harness
+from _neutral.t4_subset import hupr_frame_indices
 from _reference_models.hupr_pose_models import build_hupr_stfnet
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, RandomSampler, SequentialSampler
@@ -72,12 +73,22 @@ if args.input_manifest:
             for capture, blocks in zip(captures, groups, strict=True)
             for block in blocks
         ]
+        frame_captures = [capture for capture, blocks in zip(captures, groups, strict=True) for block in blocks]
+        positions = hupr_frame_indices(split_ids[name], frame_captures, name, cfg["split"]["file_indexes"], int(cfg["seed"]))
+        split_ids[name] = [split_ids[name][i] for i in positions]
     archive = os.environ.get("OCTOSENSE_HUPR_MAP_ARCHIVE")
-    files = (
-        [Path(archive)]
-        if archive
-        else list((args.dataset_path / "radar_maps").glob("single_*.pkl"))
-    )
+    selected_captures = {int(sid.split("/", 1)[0].removeprefix("single_")) for ids in split_ids.values() for sid in ids}
+    cache_root = os.environ.get("OCTOSENSE_HUPR_CAPTURE_CACHE")
+    capture_roots = ([Path(cache_root)] if cache_root else []) + [args.dataset_path]
+    selected_files = []
+    for capture in sorted(selected_captures):
+        source = next((base / "radar_maps" / f"single_{capture}.pkl" for base in capture_roots
+                       if (base / "radar_maps" / f"single_{capture}.pkl").is_file()), None)
+        if source is None:
+            selected_files = []
+            break
+        selected_files.append(source)
+    files = selected_files or ([Path(archive)] if archive else list((args.dataset_path / "radar_maps").glob("single_*.pkl")))
     files.extend(annotation_files)
     manifest_root = Path(os.path.commonpath([str(path.resolve()) for path in files]))
     harness.write_input_manifest(args.input_manifest, manifest_root, files, split_ids)

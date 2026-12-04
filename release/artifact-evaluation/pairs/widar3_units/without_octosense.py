@@ -19,6 +19,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler, Subset
 
 from _neutral import harness
+from _neutral.t4_subset import subset_reference
 from _reference_models.rfcrate_units import build_units_classifier
 
 _HEADER_STRUCT = struct.Struct("<LHHBBBBBbBBHH")
@@ -190,7 +191,8 @@ def load_widar3_splits(
         "val": [train_records[i][0] for i in val_idx],
         "test": [r[0] for r in test_records],
     }
-    return split_datasets, split_ids
+    labels = {"train": [label_map[train_records[i][2]] for i in train_idx], "val": [label_map[train_records[i][2]] for i in val_idx], "test": [label_map[r[2]] for r in test_records]}
+    return subset_reference(split_datasets, split_ids, labels, "widar3", int(split_cfg["seed"]))
 
 
 def evaluate(

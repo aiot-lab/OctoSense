@@ -375,7 +375,7 @@ def _run(args: argparse.Namespace, state_dir: Path) -> int:
             result_path = out_dir / "result.json"
             log_path = out_dir / "run.log"
             script = PAIRS_DIR / pair_key / f"{arm}.py"
-            sources = [script, NEUTRAL_DIR / "__init__.py", NEUTRAL_DIR / "harness.py"]
+            sources = [script, NEUTRAL_DIR / "__init__.py", NEUTRAL_DIR / "harness.py", NEUTRAL_DIR / "t4_subset.py"]
             if arm == "without_octosense":
                 sources.append(NEUTRAL_DIR / "forbid_octosense.py")
                 sources.extend(PAIRS_DIR / name for name in reference_modules)
@@ -384,6 +384,7 @@ def _run(args: argparse.Namespace, state_dir: Path) -> int:
             inputs = {
                 "dataset": dataset,
                 "num_workers": args.num_workers,
+                "t4_subset": os.environ.get("OCTOSENSE_T4_PROFILE") == "1",
                 "program_sha256": harness.files_digest(PAIRS_DIR, sources)[0],
             }
             if arm == "with_octosense":

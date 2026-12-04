@@ -148,6 +148,12 @@ def setup(
             scheduler_params["total_epochs"] = max(
                 int(scheduler_params["total_epochs"]), cfg["epochs"]
             )
+    if (os.environ.get("OCTOSENSE_T4_PROFILE") == "1"
+            and cfg["epochs"] < protocol["epochs"] and cfg["scheduler"] == "warmup_cosine"):
+        cfg["scheduler_params"]["total_epochs"] = cfg["epochs"]
+        cfg["scheduler_params"]["warmup_epochs"] = min(
+            int(protocol["scheduler_params"]["warmup_epochs"]), cfg["epochs"] // 5
+        )
     if args.batch_size is not None:
         if int(args.batch_size) <= 0:
             raise ValueError(f"--batch-size must be positive, got {args.batch_size}")
@@ -520,6 +526,7 @@ def record(
 
     payload: dict[str, Any] = {
         "receipt_version": RECEIPT_VERSION,
+        "data_profile": "t4" if os.environ.get("OCTOSENSE_T4_PROFILE") == "1" else "full",
         "pair_key": str(cfg["pair_key"]),
         "arm": str(arm),
         "seed": int(cfg["seed"]),

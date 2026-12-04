@@ -1,6 +1,9 @@
 """Locate the published Scene1 Wi-Fi arrays used by the XRF55 paired protocol."""
 
+import hashlib
+import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -30,8 +33,47 @@ _EXPECTED_SAMPLES = frozenset(
 )
 
 
-def _validate_scene_grid(root: Path) -> None:
+def _selected_samples() -> frozenset[tuple[int, int, int]]:
+    if os.environ.get("OCTOSENSE_T4_PROFILE") != "1":
+        return _EXPECTED_SAMPLES
+    source = Path(__file__).resolve().parents[1] / "pairs/_neutral/t4_subset.py"
+    spec = importlib.util.spec_from_file_location("_xrf55_subset_policy", source)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.xrf55_selected_keys()
+
+
+def _selection_receipt() -> dict:
+    samples = _selected_samples()
+    return {
+        "profile": "t4" if os.environ.get("OCTOSENSE_T4_PROFILE") == "1" else "full",
+        "sample_count": len(samples),
+        "sample_keys_sha256": hashlib.sha256(
+            json.dumps(sorted(samples), separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+
+
+def _expanded_bytes() -> int:
+    if os.environ.get("OCTOSENSE_T4_PROFILE") != "1":
+        return PAIR_EXPANDED_BYTES
+    return (PAIR_EXPANDED_BYTES * len(_selected_samples()) + 32_999) // 33_000
+
+
+def _validate_scene_grid(root: Path, *, cache: bool = False) -> None:
     """Check the same Scene1 population and trial identities used by both arms."""
+    expected = _selected_samples()
+    receipt_path = root / ".validated_scene_arrays.json"
+    try:
+        receipt = json.loads(receipt_path.read_text())
+        previous = receipt.get("files", {}) if receipt.get("version") == 1 else {}
+        if not isinstance(previous, dict):
+            previous = {}
+    except (OSError, ValueError, AttributeError):
+        previous = {}
+    verified: dict[str, list] = {}
+    checked_sources: set[tuple] = set()
     samples: set[tuple[int, int, int]] = set()
     for scene in _SCENES:
         directory = root / scene / "WiFi"
@@ -46,24 +88,43 @@ def _validate_scene_grid(root: Path) -> None:
             key = tuple(map(int, match.groups()))
             if key in samples:
                 raise ValueError(f"Duplicate XRF55 paired subject/action/trial {key}: {path}")
-            array = np.load(path, mmap_mode="r", allow_pickle=False)
-            if array.shape != (270, 1000) or array.dtype.kind not in "iuf":
-                raise ValueError(
-                    f"XRF55 paired input requires real numeric (270, 1000) arrays: "
-                    f"{path} has shape {array.shape} and dtype {array.dtype}"
-                )
-            del array
             samples.add(key)
-    missing = sorted(_EXPECTED_SAMPLES - samples)
+            if key not in expected:
+                continue
+            stat = path.stat()
+            signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            relative = path.relative_to(root).as_posix()
+            if previous.get(relative) != list(signature) and signature not in checked_sources:
+                array = np.load(path, mmap_mode="r", allow_pickle=False)
+                if array.shape != (270, 1000) or array.dtype.kind not in "fc":
+                    raise ValueError(
+                        f"XRF55 paired input requires floating or complex (270, 1000) arrays: "
+                        f"{path} has shape {array.shape} and dtype {array.dtype}"
+                    )
+                if not np.isfinite(array).all():
+                    raise ValueError(
+                        f"XRF55 paired input contains non-finite source values: {path}"
+                    )
+                del array
+            checked_sources.add(signature)
+            verified[relative] = list(signature)
+    missing = sorted(expected - samples)
     unexpected = sorted(samples - _EXPECTED_SAMPLES)
     if missing or unexpected:
         raise FileNotFoundError(
             "XRF55 paired Scene1 Wi-Fi arrays are incomplete. "
             f"Missing {len(missing)} samples (first {missing[:3]}); "
             f"unexpected {len(unexpected)} samples (first {unexpected[:3]}). "
-            "The shared datasets release needs the complete published Scene1/WiFi and "
-            "Scene1-part2/WiFi arrays."
+            "Supply the required published Scene1/WiFi and Scene1-part2/WiFi arrays."
         )
+    if cache:
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as temporary:
+            json.dump({"version": 1, "files": verified}, temporary)
+            pending = Path(temporary.name)
+        try:
+            pending.replace(receipt_path)
+        finally:
+            pending.unlink(missing_ok=True)
 
 
 def resolve_xrf55_paired_inputs(dataset_root: Path, shared_datasets_root: Path) -> Path:
@@ -103,6 +164,9 @@ def _published_scene_dirs(root: Path) -> tuple[Path, Path] | None:
 def _extract_archive(archive: Path, destination: Path, emit) -> None:
     """Copy the two publisher Wi-Fi trees, retaining no other modalities or scenes."""
     count = 0
+    selected = _selected_samples()
+    for scene in _SCENES:
+        (destination / scene / "WiFi").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile() as error_log:
         with subprocess.Popen(
             ["zstd", "-dc", str(archive.resolve())], stdout=subprocess.PIPE, stderr=error_log
@@ -124,6 +188,8 @@ def _extract_archive(archive: Path, destination: Path, emit) -> None:
                             or tuple(map(int, match.groups())) not in _EXPECTED_SAMPLES
                         ):
                             raise ValueError(f"Invalid XRF55 Table 2 archive member: {entry.name}")
+                        if tuple(map(int, match.groups())) not in selected:
+                            continue
                         target = destination / scene / "WiFi" / parts[-1]
                         target.parent.mkdir(parents=True, exist_ok=True)
                         content = stream.extractfile(entry)
@@ -136,7 +202,7 @@ def _extract_archive(archive: Path, destination: Path, emit) -> None:
                                 "progress",
                                 "Extracting XRF55 Table 2 Wi-Fi features",
                                 completed=count,
-                                total=len(_EXPECTED_SAMPLES),
+                                total=len(selected),
                             )
                 while proc.stdout.read(1024**2):
                     pass
@@ -154,6 +220,14 @@ def _valid_archive_cache(destination: Path, receipt: dict) -> bool:
         recorded = json.loads((destination / ".archive_receipt.json").read_text())
         if recorded != receipt:
             return False
+        selection_path = destination / ".array_selection.json"
+        if selection_path.exists():
+            recorded_selection = json.loads(selection_path.read_text())
+            if not isinstance(recorded_selection, dict) or (
+                recorded_selection != _selection_receipt()
+                and recorded_selection.get("profile") != "full"
+            ):
+                return False
         _validate_scene_grid(destination)
         return True
     except (OSError, ValueError):
@@ -173,7 +247,12 @@ def prepare_xrf55_paired_inputs(
 ) -> tuple[Path, dict]:
     """Find published arrays under the mounted Drive or prepare their local archive subset."""
     from candidate_runtime import archive_receipt_payload
+    from colab_storage import atomic_json, new_cache, owned_cache, remove_owned_cache
 
+    selection = _selection_receipt()
+    selection_fields = {"selection": selection} if selection["profile"] == "t4" else {}
+    suffix = f"-t4-{selection['sample_keys_sha256'][:12]}" if selection_fields else ""
+    expanded_bytes = _expanded_bytes()
     errors = []
     workspace.mkdir(parents=True, exist_ok=True)
     for root in (shared_root, *(shared_root / name for name in _LOOSE_ROOTS)):
@@ -182,23 +261,35 @@ def prepare_xrf55_paired_inputs(
             continue
         try:
             emit("phase", "Checking XRF55 Table 2 Wi-Fi feature files")
-            with tempfile.TemporaryDirectory(dir=workspace, prefix="xrf55-loose-") as temporary:
-                staged = Path(temporary) / "inputs"
+            preferred = workspace / f"loose{suffix}"
+            candidates = (
+                preferred,
+                workspace / "loose",
+                *sorted(workspace.glob(f"{preferred.name}-*")),
+            )
+            for destination in candidates:
+                if destination.is_dir() and all(
+                    (destination / scene / "WiFi").resolve() == original.resolve()
+                    for scene, original in zip(_SCENES, paths, strict=True)
+                ):
+                    _validate_scene_grid(destination, cache=owned_cache(destination))
+                    return destination, {"kind": "directory", "path": str(root), **selection_fields}
+            destination = new_cache(preferred)
+            try:
                 for scene, original in zip(_SCENES, paths, strict=True):
-                    (staged / scene).mkdir(parents=True)
-                    (staged / scene / "WiFi").symlink_to(
+                    (destination / scene).mkdir(parents=True)
+                    (destination / scene / "WiFi").symlink_to(
                         original.resolve(), target_is_directory=True
                     )
-                _validate_scene_grid(staged)
-                destination = workspace / "loose"
-                if destination.exists():
-                    shutil.rmtree(destination)
-                staged.rename(destination)
+                _validate_scene_grid(destination, cache=True)
+            except BaseException:
+                remove_owned_cache(destination)
+                raise
             emit(
                 "line",
-                f"XRF55 Table 2 inputs ready · {len(_EXPECTED_SAMPLES):,} samples in {root}",
+                f"XRF55 Table 2 inputs ready · {selection['sample_count']:,} samples in {root}",
             )
-            return destination, {"kind": "directory", "path": str(root)}
+            return destination, {"kind": "directory", "path": str(root), **selection_fields}
         except (OSError, ValueError) as error:
             errors.append(f"{root.name}: {error}")
 
@@ -208,18 +299,24 @@ def prepare_xrf55_paired_inputs(
             continue
         try:
             receipt = archive_receipt_payload(archive, list(PAIR_ARCHIVE_MEMBERS))
-            destination = workspace / name.removesuffix(".tar.zst")
-            if not _valid_archive_cache(destination, receipt):
+            preferred = workspace / f"{name.removesuffix('.tar.zst')}{suffix}"
+            candidates = (
+                preferred,
+                workspace / name.removesuffix(".tar.zst"),
+                *sorted(workspace.glob(f"{preferred.name}-*")),
+            )
+            destination = next(
+                (path for path in candidates if _valid_archive_cache(path, receipt)), None
+            )
+            if destination is None:
                 emit("phase", f"Looking for XRF55 Table 2 Wi-Fi features in {name}")
-                if destination.exists():
-                    shutil.rmtree(destination)
                 free = shutil.disk_usage(workspace).free
                 if (
                     raw_cleanup
                     and not raw_cleanup["local_base"]
                     .resolve()
                     .is_relative_to(shared_root.resolve())
-                    and (raw_cleanup["enabled"] or free < PAIR_EXPANDED_BYTES)
+                    and (raw_cleanup["enabled"] or free < expanded_bytes)
                 ):
                     release_owned_xrf55_raw(
                         raw_cleanup["local_base"],
@@ -233,28 +330,34 @@ def prepare_xrf55_paired_inputs(
                         "line",
                         f"XRF55 Table 2 disk · free after staging "
                         f"{shutil.disk_usage(workspace).free / 1024**3:.2f} GiB "
-                        "· published features 66.39 GiB",
+                        f"· selected features {expanded_bytes / 1024**3:.2f} GiB",
                     )
                 free = shutil.disk_usage(workspace).free
-                if name == PAIR_ARCHIVE_NAME and free < PAIR_EXPANDED_BYTES:
+                if name == PAIR_ARCHIVE_NAME and free < expanded_bytes:
                     raise InsufficientXRF55Space(
-                        f"XRF55 Table 2 needs {PAIR_EXPANDED_BYTES / 1024**3:.2f} GiB "
+                        f"XRF55 Table 2 needs {expanded_bytes / 1024**3:.2f} GiB "
                         f"for published features; only {free / 1024**3:.2f} GiB is free. "
                         "Free local space and rerun Cell 7; Drive sources and reports are retained."
                     )
-                with tempfile.TemporaryDirectory(
-                    dir=workspace, prefix="xrf55-archive-"
-                ) as temporary:
-                    staged = Path(temporary) / "inputs"
-                    _extract_archive(archive, staged, emit)
-                    _validate_scene_grid(staged)
-                    (staged / ".archive_receipt.json").write_text(json.dumps(receipt))
-                    staged.rename(destination)
+                destination = new_cache(preferred)
+                try:
+                    _extract_archive(archive, destination, emit)
+                    _validate_scene_grid(destination, cache=True)
+                    atomic_json(destination / ".array_selection.json", selection)
+                    atomic_json(destination / ".archive_receipt.json", receipt)
+                except BaseException:
+                    remove_owned_cache(destination)
+                    raise
             emit(
                 "line",
-                f"XRF55 Table 2 inputs ready · {len(_EXPECTED_SAMPLES):,} samples from {name}",
+                f"XRF55 Table 2 inputs ready · {selection['sample_count']:,} samples from {name}",
             )
-            return destination, {"kind": "archive", "path": str(archive), "receipt": receipt}
+            return destination, {
+                "kind": "archive",
+                "path": str(archive),
+                "receipt": receipt,
+                **selection_fields,
+            }
         except InsufficientXRF55Space:
             raise
         except (OSError, ValueError, tarfile.TarError) as error:
@@ -306,9 +409,11 @@ def release_owned_xrf55_raw(
     emit,
 ) -> bool:
     """Release only receipt-owned raw WiFi after this run's Table 1 report is saved."""
+    from colab_storage import owned_cache
+
     receipt_path = local_base / ".extract_receipt.json"
     raw = dataset_root / "WiFi"
-    if saved_summary is None or local_base.is_symlink() or raw.is_symlink():
+    if saved_summary is None or not owned_cache(local_base) or raw.is_symlink():
         return False
     try:
         base = local_base.resolve()
@@ -359,7 +464,8 @@ def preflight_xrf55_table2(
         free = shutil.disk_usage(workspace).free
         emit(
             "line",
-            f"XRF55 Table 2 disk · free {free / 1024**3:.2f} GiB · published features 66.39 GiB",
+            f"XRF55 Table 2 disk · free {free / 1024**3:.2f} GiB "
+            f"· selected features {_expanded_bytes() / 1024**3:.2f} GiB",
         )
         return prepare_xrf55_paired_inputs(
             shared_root,

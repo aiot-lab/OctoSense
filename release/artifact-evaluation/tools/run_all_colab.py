@@ -31,6 +31,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from candidate_runtime import archive_receipt_payload, identify_candidate  # noqa: E402
+from colab_storage import atomic_json, indexed_path, remove_owned_cache  # noqa: E402
 from colab_events import EVENT_PATH, EVENT_STREAM, follow_events, log_event  # noqa: E402
 from xrf55_paired_inputs import PAIR_ARCHIVE_MEMBERS, PAIR_ARCHIVES  # noqa: E402
 
@@ -154,18 +155,12 @@ def _candidate_module(nb: Any, candidate: str) -> str | None:
 
 
 def _write_status(status_path: Path, payload: dict[str, Any]) -> None:
-    status_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=status_path.parent, prefix=".batch-status-", delete=False
-    ) as stream:
-        pending = Path(stream.name)
-        try:
-            json.dump(payload, stream, indent=2, ensure_ascii=False)
-            stream.write("\n")
-            stream.close()
-            pending.replace(status_path)
-        finally:
-            pending.unlink(missing_ok=True)
+    batch_id = payload.get("batch_id")
+    if batch_id:
+        if Path(batch_id).name != batch_id or batch_id in {".", ".."}:
+            raise ValueError("Invalid batch identity")
+        atomic_json(status_path.parent / "batches" / batch_id / status_path.name, payload)
+    atomic_json(status_path, payload)
 
 
 def _sha256(path: Path) -> str:
@@ -178,7 +173,9 @@ def _summaries(directory: Path) -> dict[Path, int]:
         path: path.stat().st_mtime_ns
         for path in (
             *directory.glob("*_summary.json"),
+            *directory.glob("runs/*/*_summary.json"),
             *directory.glob("semantic_error_audit.json"),
+            *directory.glob("runs/*/semantic_error_audit.json"),
             *directory.glob("rfcrate_uwb2/*/summary.json"),
         )
         if path.name != "paired_summary.json"
@@ -344,6 +341,24 @@ def run_batch(
             print(f"Unreadable or missing archives in {archives}: {', '.join(missing)}. "
                   "Check the shared OctoSense shortcut and Drive access.", flush=True)
 
+    if include_paired and shutil.which("nvidia-smi") and any(ds in PAIRED_DATASETS for _, ds in queue):
+        from paired_cuda_budget import print_run_plan
+        import runpy
+
+        pairs_dir = candidate_root / "release/artifact-evaluation/pairs"
+        subset_caps = runpy.run_path(str(pairs_dir / "_neutral/t4_subset.py"))["t4_split_caps"]
+        gpu = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, check=False,
+        )
+        if gpu.returncode == 0 and gpu.stdout.strip():
+            memory = [value.strip() for value in gpu.stdout.splitlines()[0].split(",")]
+            if len(memory) == 2 and all(value.isdecimal() for value in memory):
+                free_bytes, total_bytes = (int(value) * 1024**2 for value in memory)
+                print_run_plan(pairs_dir / "_neutral/protocol", {ds for _, ds in queue}, epochs,
+                               free_bytes, subset_caps if run_mode == "free_t4_fast" else lambda ds: {},
+                               total_bytes=total_bytes)
+
     child_env = dict(
         os.environ,
         MPLBACKEND="Agg",
@@ -351,6 +366,7 @@ def run_batch(
         OCTOSENSE_CANDIDATE_SHA256=candidate,
         OCTOSENSE_RESULTS_DIR=str(results_dir),
         OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
+        OCTOSENSE_T4_PROFILE="1" if run_mode == "free_t4_fast" else "0",
         OCTOSENSE_BATCH_CLEAN_EXTRACTED="1" if clean_extracted else "0",
         OCTOSENSE_COLAB_RUN_MODE=run_mode or "",
         OCTOSENSE_COLAB_EPOCHS=str(epochs) if epochs is not None else "",
@@ -407,7 +423,11 @@ def run_batch(
         if not isinstance(payload, dict):
             return None
         if ds_id == "semantic_error_detection":
-            if payload.get("total_cases") != 24 or payload.get("caught_before_training") != 24:
+            if (
+                not run_id or payload.get("run_id") != run_id
+                or payload.get("candidate_sha256") not in (None, candidate)
+                or payload.get("total_cases") != 24 or payload.get("caught_before_training") != 24
+            ):
                 return None
             return payload
         if payload.get("dataset_id") != ds_id:
@@ -452,8 +472,8 @@ def run_batch(
     def _paired_receipt(
         ds_id: str, nb_path: Path, run_id: str | None, *, allow_blocked: bool = False,
     ) -> dict[str, Any] | None:
-        path = results_dir / ds_id / "paired_summary.json"
         try:
+            path = indexed_path(results_dir / ds_id, "paired_ae", run_id, "paired_summary.json")
             payload = json.loads(path.read_text())
             expected = _expected_pairs(nb_path)
             if (
@@ -475,10 +495,16 @@ def run_batch(
                 and payload.get("pairs") == {}
             ):
                 return payload
-            if (
-                payload.get("status") != "completed"
-                or set(payload.get("pairs", {})) != set(expected)
-            ):
+            blocked = payload.get("blocked_pairs", {})
+            if blocked:
+                if (not allow_blocked or payload.get("status") != "blocked"
+                        or payload.get("stage") != "gpu_preflight" or not isinstance(blocked, dict)
+                        or any(not isinstance(reason, str) or not reason.strip() for reason in blocked.values())):
+                    return None
+            elif payload.get("status") != "completed":
+                return None
+            completed = set(payload.get("pairs", {}))
+            if completed.union(blocked) != set(expected):
                 return None
             if ds_id == "xrf55":
                 source = payload.get("input_source")
@@ -499,7 +525,7 @@ def run_batch(
                     or not source_path.is_relative_to(drive_dataset_root)
                 ):
                     return None
-            for pair in expected:
+            for pair in completed:
                 protocol_path = (
                     candidate_root
                     / "release/artifact-evaluation/pairs/_neutral/protocol"
@@ -509,11 +535,15 @@ def run_batch(
                 if expected_epochs is None:
                     expected_epochs = json.loads(protocol_path.read_text())["epochs"]
                 arms = payload["pairs"][pair]
-                if arms["with_octosense"].get("batch_size") != arms["without_octosense"].get(
+                expected_arms = {"with_octosense", "without_octosense"}
+                if (not isinstance(arms, dict) or not arms or not set(arms) <= expected_arms
+                        or (pair not in blocked and set(arms) != expected_arms)):
+                    return None
+                if len(arms) == 2 and arms["with_octosense"].get("batch_size") != arms["without_octosense"].get(
                     "batch_size"
                 ):
                     return None
-                for arm in ("with_octosense", "without_octosense"):
+                for arm in arms:
                     record = arms[arm]
                     result = Path(record["result_file"]).resolve()
                     if (
@@ -570,7 +600,7 @@ def run_batch(
                         paired is not None
                         and previous.get("paired_summary") == paired
                         and previous.get("paired_summary_sha256")
-                        == _sha256(ds_results_dir / "paired_summary.json")
+                        == _sha256(indexed_path(ds_results_dir, "paired_ae", previous["run_id"], "paired_summary.json"))
                     )
                 if reusable and ds_id != "semantic_error_detection":
                     archive_path = drive_dataset_root / f"{ds_id}.tar.zst"
@@ -647,6 +677,8 @@ def run_batch(
 
         t0 = time.perf_counter()
         child_env["OCTOSENSE_RUN_ID"] = run_id
+        local_output = Path("/content/outputs") / ds_id / run_id
+        child_env["OCTOSENSE_LOCAL_OUTPUT_DIR"] = str(local_output)
         source_notebook_sha256 = _sha256(nb_path)
         nb = nbformat.read(str(nb_path), as_version=4)
         for cell in nb.cells:
@@ -701,14 +733,35 @@ def run_batch(
 
         elapsed = round(time.perf_counter() - t0, 2)
         out_nb_path = executed_dir / nb_name
-        nbformat.write(nb, str(out_nb_path))
+        archived_nb_path = executed_dir / run_id / nb_name
+        archived_nb_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=archived_nb_path.parent,
+                                         prefix=".notebook-", delete=False) as stream:
+            pending_nb = Path(stream.name)
+            try:
+                nbformat.write(nb, stream)
+                stream.close()
+                pending_nb.replace(archived_nb_path)
+            finally:
+                pending_nb.unlink(missing_ok=True)
+        pending_latest = executed_dir / f".{run_id}.ipynb"
+        try:
+            shutil.copy2(archived_nb_path, pending_latest)
+            pending_latest.replace(out_nb_path)
+        finally:
+            pending_latest.unlink(missing_ok=True)
 
         err_info = _extract_error_info(nb)
         summaries = _summaries(ds_results_dir)
         summary_files = sorted(
             (path for path, mtime in summaries.items() if existing_summaries.get(path) != mtime),
-            key=summaries.__getitem__,
+            key=lambda path: ("runs" in path.relative_to(ds_results_dir).parts, summaries[path]),
         )
+        if ds_id == "semantic_error_detection":
+            # Current-run identity is authoritative even on coarse Drive mtime ticks.
+            # Read just this run's record (or the legacy latest), never old contents.
+            semantic_path = indexed_path(ds_results_dir, "runs", run_id, "semantic_error_audit.json")
+            summary_files = [semantic_path] if semantic_path.is_file() else []
         summary_payload = (
             _valid_summary_payload(ds_id, summary_files[-1], run_id) if summary_files else None
         )
@@ -750,6 +803,7 @@ def run_batch(
             "elapsed_sec": elapsed,
             "finished_at": datetime.now(UTC).isoformat(),
             "executed_notebook": str(out_nb_path),
+            "archived_executed_notebook": str(archived_nb_path),
             "summary_file": str(summary_files[-1]) if summary_files else None,
             "summary": summary_payload,
             "octosense_module": module,
@@ -760,7 +814,7 @@ def run_batch(
         }
         if paired_payload is not None:
             entry["paired_summary"] = paired_payload
-            entry["paired_summary_sha256"] = _sha256(ds_results_dir / "paired_summary.json")
+            entry["paired_summary_sha256"] = _sha256(indexed_path(ds_results_dir, "paired_ae", run_id, "paired_summary.json"))
         if ds_id == "xrf55":
             entry["main_status"] = "passed" if summary_payload is not None else "failed"
             entry["paired_status"] = (
@@ -772,7 +826,9 @@ def run_batch(
             entry["summary_sha256"] = _sha256(summary_files[-1])
         runs_by_id[ds_id] = entry
 
-        local_output = Path("/content/outputs") / ds_id
+        local_output = Path((summary_payload or {}).get("local_output_dir") or local_output)
+        if not local_output.exists():
+            local_output = Path("/content/outputs") / ds_id
         diagnostics_saved = True
         if status == "failed":
             diagnostics = ds_results_dir / "diagnostics" / run_id
@@ -806,28 +862,31 @@ def run_batch(
             )
 
         if clean_extracted:
-            # HuPR streams into session-owned staging under local_output; its legacy
-            # dataset directory may contain user-provided captures from another run.
-            cleanup_dirs = (local_output,) if ds_id == "hupr" else (
-                Path("/content/datasets") / ds_id, local_output,
-            )
+            recorded_cache = (summary_payload or {}).get("local_dataset_cache")
+            cleanup_dirs = [] if ds_id == "hupr" else [
+                Path(recorded_cache) if recorded_cache else Path("/content/datasets") / ds_id,
+            ]
+            if diagnostics_saved:
+                cleanup_dirs.append(local_output)
             for local_dir in cleanup_dirs:
-                if not local_dir.exists() or (local_dir == local_output and not diagnostics_saved):
-                    continue
                 try:
-                    shutil.rmtree(local_dir)
+                    removed = remove_owned_cache(local_dir)
                 except OSError as exc:
                     print(f"  Local cleanup failed for {local_dir}: {exc}", flush=True)
                 else:
-                    print(f"  Removed local temporary files in {local_dir}", flush=True)
+                    if removed:
+                        print(f"  Removed local temporary files in {local_dir}", flush=True)
+                    elif local_dir.exists():
+                        print(f"  Kept existing directory: {local_dir}", flush=True)
 
         filesystem = "/content" if Path("/content").exists() else "."
         entry["free_disk_gb_after"] = round(shutil.disk_usage(filesystem).free / 1024.0**3, 1)
         _write_status(status_path, _build_status_payload(current=None))
+        atomic_json(ds_results_dir / "runs" / run_id / "batch_entry.json", entry)
         _progress(pos, len(queue), f"{nb_name} — {status}")
 
     _write_status(status_path, _build_status_payload(current=None))
-    return json.loads(status_path.read_text(encoding="utf-8"))
+    return _build_status_payload(current=None)
 
 
 def main() -> int:

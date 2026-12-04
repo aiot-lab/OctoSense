@@ -15,6 +15,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler, Subset
 
 from _neutral import harness
+from _neutral.t4_subset import subset_reference, reference_source_files
 from _reference_models.resnet18 import build_resnet18
 
 _ALL_SUBJECTS = {f"S{i:02d}" for i in range(1, 41)}
@@ -38,16 +39,22 @@ def _discover_records(root: Path, val_subjects: set[str]) -> list[tuple[str, str
 
 
 def _mmfi_frame_tensor(raw: object) -> Tensor:
-    value = np.asarray(raw, dtype=np.float32).copy()
+    source = np.asarray(raw)
+    if source.dtype.kind not in "iuf":
+        raise ValueError(f"MM-Fi CSIamp requires real numeric amplitudes, got {source.dtype}")
+    value = source.astype(np.float32, copy=True)
     if value.ndim != 3 or sorted(value.shape) != [3, 10, 114]:
         raise ValueError(f"MM-Fi CSIamp must contain axes [3,114,10], got {tuple(value.shape)}")
     axes = list(value.shape)
     value = np.moveaxis(value, (axes.index(3), axes.index(114), axes.index(10)), (0, 1, 2))
-    value[~np.isfinite(value)] = np.nan
+    if not np.isfinite(value).any():
+        raise ValueError("MM-Fi CSIamp has no finite observations in frame")
     for idx in range(value.shape[2]):
         col = value[:, :, idx]
         finite = np.isfinite(col)
-        col[~finite] = float(col[finite].mean()) if finite.any() else 0.0
+        if not finite.any():
+            raise ValueError(f"MM-Fi CSIamp has no finite observations in time column {idx}")
+        col[~finite] = col[finite].mean()
     low, high = float(value.min()), float(value.max())
     if high > low:
         value = (value - low) / (high - low)
@@ -90,7 +97,8 @@ def load_mmfi_splits(
     split_ids = {
         name: [records[i][0] for i in idxs] for name, idxs in split_indices.items()
     }
-    return split_datasets, split_ids
+    labels = {name: [records[i][2] for i in idxs] for name, idxs in split_indices.items()}
+    return subset_reference(split_datasets, split_ids, labels, "mmfi", int(split_cfg["seed"]))
 
 
 def evaluate(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[float, int]:
@@ -113,7 +121,7 @@ seed = int(cfg["seed"])
 
 split_datasets, split_ids = load_mmfi_splits(args.dataset_path, cfg["split"])
 if args.input_manifest:
-    files = [args.dataset_path / row[1] for row in split_datasets["train"].dataset.records]
+    files = reference_source_files(split_datasets, args.dataset_path, "mmfi")
     harness.write_input_manifest(args.input_manifest, args.dataset_path, files, split_ids)
     raise SystemExit(0)
 loaders: dict[str, DataLoader] = {}

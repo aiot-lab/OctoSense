@@ -236,7 +236,8 @@ def summarize(state):
         emit(
             "line",
             f"{title}: accuracy {arm['sample_accuracy_evaluated_subset']:.2%} "
-            f"on {arm['evaluated_sample_count']} evaluated samples.",
+            f"on {arm['evaluated_sample_count']} evaluated / {arm['test_split_count']} test split samples "
+            f"· checkpoint {arm.get('checkpoint_semantics', 'unrecorded')}",
         )
     emit("line", f"Saved comparison: {path}")
     if summary["status"] != "completed":

@@ -8,7 +8,7 @@ Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoS
 
 | Goal | Notebook and action | Paper |
 | --- | --- | --- |
-| Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb), choose the run scope and training budget, then choose **Runtime → Run all**. Choose **Paper protocol** to use the recorded experiment settings. | Section 4, Table 1; Section 5 |
+| Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb), choose the run scope and training budget, then choose **Runtime → Run all**. The default selects all datasets at one epoch. Choose **All samples** for full splits or **Paper protocol** for recorded epoch counts. | Section 4, Table 1; Section 5 |
 | Switch datasets and models | In [00_wifi_dataset_model_swap.ipynb](./00_wifi_dataset_model_swap.ipynb), run Cell 1, select a dataset and model in Cell 2, then run Cells 2–5. Repeat Cells 2–5 after changing the selection. | Section 3.3 |
 | Inspect semantic checks | Run [00_semantic_error_detection.ipynb](./00_semantic_error_detection.ipynb) with its default mode and view the report in Cell 5. | Section 5, Fig. 10 |
 | Run paired experiments | **Run Table 2 paired benchmarks** is enabled by default in batch and standalone runs. In a standalone dataset notebook with a comparison, run Cells 1–2, then run Cell 7. With OctoSense runs first, followed by Without OctoSense. | Section 5, Table 2 |
@@ -19,10 +19,11 @@ Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoS
 | Run scope | Experiments |
 | --- | --- |
 | **Quick review** | Semantic checks and the OctoNet notebook, including its Table 2 comparison when enabled. |
-| **Full suite** | All ten dataset notebooks, semantic checks, both RF-CRATE UWB2 routes, and the 13 Table 2 comparisons when enabled. |
+| **Full suite** | All ten dataset notebooks with T4 sample budgets, semantic checks, both RF-CRATE UWB2 routes, and all 13 Table 2 comparisons when enabled. |
+| **All samples** | Full splits with the selected epoch budget. |
 | **Paper protocol** | The full experiment set with each experiment's recorded training configuration. |
 
-The global training presets set the epoch budget for trainable experiments. Choose **quickstart** for 1, **fast** for 3 (default), **full** for 30, or **custom** and enter a positive number. **Paper protocol** uses the recorded epochs. `RUN_PAIRED_EXP` controls the Table 2 comparisons for the selected dataset notebooks. Unchecking it skips the Table 2 runs.
+The global training presets set the epoch budget for trainable experiments. Choose **quickstart** for 1 (default), **fast** for 3, **full** for 30, or **custom** and enter a positive number. **Paper protocol** uses the recorded epochs. `RUN_PAIRED_EXP` controls the Table 2 comparisons for the selected dataset notebooks. Unchecking it skips the Table 2 runs.
 
 The top progress bar tracks the batch. The current dataset below it shows data preparation, the training epoch and batch when available, testing, and report saving. Each dataset has a metadata card; the training and test lines use the effective model and loader settings.
 
@@ -41,7 +42,7 @@ The top progress bar tracks the batch. The current dataset below it shows data p
 | SignFi | [09_signfi.ipynb](./09_signfi.ipynb) | Section 4, Table 1 |
 | FallDar | [10_falldar.ipynb](./10_falldar.ipynb) | Section 4, Table 1 |
 
-Keep the default settings for an initial run. Dataset notebooks expose task or model choices where applicable, followed by advanced settings. In notebooks that include Cell 7, its paired controls are independent of the main training mode.
+Keep the default settings for an initial run. Dataset notebooks expose task or model choices where applicable, followed by advanced settings. In notebooks that include Cell 7, Cell 7 uses the selected sample profile and its own epoch control when opened independently.
 
 ## Data inputs
 
@@ -51,7 +52,7 @@ The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published arc
 - Widar3 requires `metas.csv` and the CSI receiver captures used by the cross-domain split. OctoNet requires `cut_manual.csv` and the five mmWave nodes it indexes.
 - For the MM-Fi pair, select Wi-Fi. CSI-Bench requires its task metadata, label mapping, split files, and the HDF5 recordings they reference, including recordings under `Multitask/sub_Human_h5` for the shared tasks.
 - HuPR uses `radar_maps/single_N.pkl` and the three `annotations/hrnet_annot_*.json` files for the notebook and its four pairs.
-- XRF55 uses `WiFi/Scene_*/` DAT captures for Table 1. Table 2 requires both Wi-Fi feature trees from the [authors' preprocessed release](https://github.com/airslab2020/XRF55-repo#dataset-download-links). The shared datasets include both published Wi-Fi volumes in `xrf55_scene1_wifi_features.tar.zst`; an extracted publisher layout is also accepted. The notebook also accepts a compatible legacy archive named `xrf55_preprocessed.tar.zst` or `xrf55.tar.zst`. The XRF55 batch checks source metadata before training and saves the Table 1 report independently. Cell 7 extracts and validates the 66.39 GiB feature payload after Table 1; when space is needed or batch cleanup is enabled, it releases only receipt-owned local raw captures after the Table 1 report is saved. Drive inputs and reports are retained.
+- XRF55 uses `WiFi/Scene_*/` DAT captures for Table 1. Table 2 requires both Wi-Fi feature trees from the [authors' preprocessed release](https://github.com/airslab2020/XRF55-repo#dataset-download-links). The shared datasets include both published Wi-Fi volumes in `xrf55_scene1_wifi_features.tar.zst`; an extracted publisher layout is also accepted. The notebook also accepts a compatible legacy archive named `xrf55_preprocessed.tar.zst` or `xrf55.tar.zst`. The XRF55 batch checks source metadata before training and saves the Table 1 report independently. Cell 7 stages 1,650 selected arrays for the T4 profile or the full 66.39 GiB feature payload for all samples; when space is needed or batch cleanup is enabled, it releases only receipt-owned local raw captures after the Table 1 report is saved. Drive inputs and reports are retained.
 - OPERAnet requires the UWB2 CSVs used by RF-CRATE. The notebook fetches the pinned RF-CRATE author code and prepares a separate Linux x86_64 Python 3.8 / PyTorch 2.1 CUDA environment for both training runs.
 - FallDar requires publisher-authorized raw DAT files in `dat/`. Its capture ID labels ship with OctoSense.
 

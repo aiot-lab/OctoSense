@@ -1,6 +1,7 @@
 """OctoNet mmWave ResNet-18 with OctoSense: dataset -> transform -> dataloader/model -> train."""
 
 from _neutral import harness
+from _neutral.t4_subset import subset_views
 
 import octosense as octo
 from octosense.transforms.modalities.radar import PointCloudClamp
@@ -25,6 +26,7 @@ splits = octo.datasets.load(
         "node_ids": split["node_ids"],
     },
 ).split(split["scheme"])
+splits = subset_views(splits, cfg["dataset"], cfg["seed"])
 model = octo.models.load(cfg["with_model"]["id"], **cfg["with_model"]["overrides"])
 initial_state_sha256 = harness.load_initial_state(
     model, args.initial_state, seed=cfg["seed"], prefix=cfg["state_dict_prefix"]
