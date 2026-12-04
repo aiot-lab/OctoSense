@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from colab_events import run_setup_logged
+
 UV_VERSION = "0.9.13"
 REFERENCE_PYTHON = "3.8.20"
 FRAMEWORK_PYTHON = "3.12"
@@ -51,14 +53,20 @@ FRAMEWORK_INDEX = (
 )
 
 
-def _python_env(work_dir):
+def _python_env(work_dir, log_path=None):
     env = dict(
-        os.environ, UV_PYTHON_INSTALL_DIR=str(work_dir / "python"), PYTHONDONTWRITEBYTECODE="1"
+        os.environ, OCTOSENSE_RFCRATE_SETUP_LOG=str(log_path or work_dir / "setup.log"), UV_PYTHON_INSTALL_DIR=str(work_dir / "python"), PYTHONDONTWRITEBYTECODE="1"
     )
     env.pop("PYTHONPATH", None)
     env.pop("PYTHONHOME", None)
     env.pop("VIRTUAL_ENV", None)
     return env
+
+
+
+def _run_setup(command, *, env, **kwargs):
+    return run_setup_logged(command, env=env, log_path=env["OCTOSENSE_RFCRATE_SETUP_LOG"],
+                            runner=subprocess.run, **kwargs)
 
 
 def _uv_usable(binary, env):
@@ -82,7 +90,7 @@ def _ensure_uv(work_dir, env):
     # so Python's venv/ensurepip and the notebook's package environment stay out of setup.
     with TemporaryDirectory(prefix="uv-bootstrap-", dir=work_dir) as temp_dir:
         staged = Path(temp_dir) / "package"
-        subprocess.run(
+        _run_setup(
             [
                 sys.executable,
                 "-m",
@@ -131,8 +139,8 @@ def _ensure_venv(uv, root, version, env):
     python = root / "bin/python"
     if _venv_usable(root, python, version, env):
         return python
-    subprocess.run([uv, "python", "install", "--no-bin", version], env=env, check=True)
-    subprocess.run(
+    _run_setup([uv, "python", "install", "--no-bin", version], env=env, check=True)
+    _run_setup(
         [
             uv,
             "venv",
@@ -152,15 +160,15 @@ def _ensure_venv(uv, root, version, env):
     return python
 
 
-def ensure_reference_python(work_dir, official_root):
+def ensure_reference_python(work_dir, official_root, *, log_path=None):
     """Return the reference Python, installing or repairing its dependencies."""
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("The reference environment requires a Linux x86_64 Colab runtime.")
     work_dir = Path(work_dir).expanduser().resolve()
-    env = _python_env(work_dir)
+    env = _python_env(work_dir, log_path)
     uv = _ensure_uv(work_dir, env)
     python = _ensure_venv(uv, work_dir / "reference", REFERENCE_PYTHON, env)
-    subprocess.run(
+    _run_setup(
         [
             uv,
             "pip",
@@ -184,15 +192,15 @@ def ensure_reference_python(work_dir, official_root):
         "from torch.utils.tensorboard import SummaryWriter; "
         "sys.path.insert(0, sys.argv[1]); import Datasets, Models, func_utils"
     )
-    subprocess.run([str(python), "-c", checks, str(official_root)], env=env, check=True)
-    subprocess.run([uv, "pip", "check", "--python", str(python)], env=env, check=True)
+    _run_setup([str(python), "-c", checks, str(official_root)], env=env, check=True)
+    _run_setup([uv, "pip", "check", "--python", str(python)], env=env, check=True)
     return python
 
 
-def ensure_framework_python(work_dir, repo, wheel):
+def ensure_framework_python(work_dir, repo, wheel, *, log_path=None):
     """Use the notebook's OctoSense or install the same candidate for Python 3.12."""
     work_dir = Path(work_dir).expanduser().resolve()
-    env = _python_env(work_dir)
+    env = _python_env(work_dir, log_path)
     env["CUDA_VISIBLE_DEVICES"] = ""
     probe_env = env.copy()
     if wheel is None:
@@ -204,7 +212,7 @@ def ensure_framework_python(work_dir, repo, wheel):
 
     uv = _ensure_uv(work_dir, env)
     python = _ensure_venv(uv, work_dir / "framework", FRAMEWORK_PYTHON, env)
-    subprocess.run(
+    _run_setup(
         [
             uv,
             "pip",
@@ -221,5 +229,5 @@ def ensure_framework_python(work_dir, repo, wheel):
         env=env,
         check=True,
     )
-    subprocess.run([str(python), "-c", check], env=env, check=True)
+    _run_setup([str(python), "-c", check], env=env, check=True)
     return python

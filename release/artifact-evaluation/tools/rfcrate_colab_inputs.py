@@ -9,6 +9,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from colab_events import run_setup_logged
+
 COMMIT = "8713663abd8578683544c0cf9c40c61064e8f06e"
 REPOSITORY = "https://github.com/aiot-lab/RF-CRATE.git"
 NOTEBOOK = "Open_Datasets/OPERAnet/README.ipynb"
@@ -120,7 +122,7 @@ def _file_identity(path):
     return [info.st_size, info.st_mtime_ns]
 
 
-def prepare_data(archive, official, data_root, reference_python):
+def prepare_data(archive, official, data_root, reference_python, *, log_path=None):
     """Prepare the author's pickle once. Keep the extracted CSVs only until it exists."""
     archive, data_root = Path(archive).resolve(), Path(data_root).resolve()
     data_root.parent.mkdir(parents=True, exist_ok=True)
@@ -133,8 +135,9 @@ def prepare_data(archive, official, data_root, reference_python):
             _stage_csv(archive, stage / "uwb2", expected)
             if _file_identity(archive) != archive_identity[1:]:
                 raise ValueError(f"OPERAnet archive changed while being read: {archive}")
-            subprocess.run(
+            run_setup_logged(
                 [str(reference_python), "-I", "-u", "-"],
+                log_path=log_path or data_root.parent / "preparation.log",
                 input=code,
                 text=True,
                 cwd=stage,

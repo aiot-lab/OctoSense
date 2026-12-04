@@ -245,3 +245,26 @@ def ensure_zstd(log_path):
         emit("line", f"zstd installation failed. Log: {log_path}\n{tail}")
         raise RuntimeError(f"Failed to install zstd. See {log_path}") from exc
     emit("line", "zstd ready")
+
+
+def run_setup_logged(cmd, *, log_path, runner=None, **kwargs):
+    """Keep preparation output on disk; surface only failed-command diagnostics.
+
+    subprocess.run communicates stdin while draining child output to a file, so
+    author scripts supplied through input cannot deadlock an output pipe.
+    """
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    runner = subprocess.run if runner is None else runner
+    try:
+        with path.open("ab") as log:
+            log.write(b"\n--- preparation command ---\n")
+            log.flush()
+            return runner(cmd, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+    except BaseException:
+        with path.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 8192))
+            tail = log.read().decode("utf-8", errors="replace").splitlines()[-20:]
+        emit("line", f"Preparation failed · complete log: {path}\n" + "\n".join(tail))
+        raise

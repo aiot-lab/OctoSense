@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from candidate_runtime import archive_receipt_payload, identify_candidate
-from colab_events import emit, ensure_zstd, run_logged
+from colab_events import emit, ensure_zstd, run_logged, run_setup_logged
 from rfcrate_colab import author_config
 from rfcrate_colab_env import ensure_framework_python, ensure_reference_python
 from rfcrate_colab_inputs import PICKLE_NAME, fetch_official, prepare_data
@@ -39,10 +39,15 @@ def prepare(repo, archive, work, results, *, local_runs=None):
     config_sha = hashlib.sha256(contents).hexdigest()
     archive_key = hashlib.sha256(json.dumps(receipt, sort_keys=True).encode()).hexdigest()
     run_work = Path(local_runs or work) / run_id / candidate / archive_key
-    reference = ensure_reference_python(work / "environments", official)
-    framework = ensure_framework_python(work / "environments", repo, wheel)
+    setup_log = results / "diagnostics" / "environment.log"
+    reference = ensure_reference_python(work / "environments", official, log_path=setup_log)
+    framework = ensure_framework_python(work / "environments", repo, wheel, log_path=setup_log)
+    emit("line", f"OPERAnet reference environment ready · log: {setup_log}")
     emit("phase", "Preparing OPERAnet UWB2 capture windows")
-    prepare_data(archive, official, run_work / "data", reference)
+    preparation_log = results / "diagnostics" / "preparation.log"
+    prepare_data(archive, official, run_work / "data", reference, log_path=preparation_log)
+    emit("line", f"OPERAnet UWB2 capture windows ready · log: {preparation_log}" if preparation_log.is_file()
+         else "Reusing prepared OPERAnet UWB2 capture windows")
     return {
         "repo": repo,
         "official": official,
@@ -156,7 +161,7 @@ def with_octosense(state):
         source = state["data"] / PICKLE_NAME
         with tempfile.TemporaryDirectory(dir=output) as temporary:
             staged = Path(temporary) / "export"
-            subprocess.run(
+            run_setup_logged(
                 [
                     str(state["framework_python"]),
                     "-c",
@@ -166,11 +171,14 @@ def with_octosense(state):
                     str(source),
                     str(staged),
                 ],
+                log_path=state["results"] / "diagnostics" / "export.log",
+                runner=subprocess.run,
                 cwd=output,
                 env=env,
                 check=True,
             )
             staged.rename(export)
+            emit("line", f"OctoSense UWB2 tensors ready · log: {state['results'] / 'diagnostics/export.log'}")
     _train(state, "octosense", export)
 
 
