@@ -174,12 +174,42 @@ def _summaries(directory: Path) -> dict[Path, int]:
         for path in (
             *directory.glob("*_summary.json"),
             *directory.glob("runs/*/*_summary.json"),
+            *directory.glob("runs/*/*_dataset_access.json"),
             *directory.glob("semantic_error_audit.json"),
             *directory.glob("runs/*/semantic_error_audit.json"),
             *directory.glob("rfcrate_uwb2/*/summary.json"),
         )
         if path.name != "paired_summary.json"
     }
+
+
+def _access_receipt(
+    directory: Path, ds_id: str, run_id: str | None, candidate: str,
+) -> dict[str, Any] | None:
+    if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
+        return None
+    path = directory / "runs" / run_id / f"{ds_id}_dataset_access.json"
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    count, rows = receipt.get("sample_count"), receipt.get("preview_rows")
+    if (receipt.get("kind") != "dataset_access" or receipt.get("status") != "passed"
+            or receipt.get("dataset_id") != ds_id or receipt.get("candidate_sha256") != candidate
+            or receipt.get("run_id") != run_id or receipt.get("metadata_source") != "packaged_metadata"
+            or type(count) is not int or count < 0 or not isinstance(rows, list)
+            or len(rows) != min(10, count) or type(receipt.get("preview_count")) is not int
+            or receipt["preview_count"] != len(rows)):
+        return None
+    ids = [row.get("sample_id") for row in rows if isinstance(row, dict)]
+    if len(ids) != len(rows) or not all(isinstance(key, str) and key for key in ids) or len(set(ids)) != len(ids):
+        return None
+    encoded = json.dumps(rows, sort_keys=True, ensure_ascii=False)
+    if hashlib.sha256(encoded.encode()).hexdigest() != receipt.get("preview_sha256"):
+        return None
+    return receipt
 
 
 def _expected_pairs(notebook: Path) -> list[str]:
@@ -249,8 +279,11 @@ def run_batch(
     epochs: int | None = None,
     batch_id: str | None = None,
 ) -> dict[str, Any]:
-    if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full"):
+    if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full", "dataset_access"):
         raise ValueError(f"Unknown notebook run mode: {run_mode}")
+    access_only = run_mode == "dataset_access"
+    if access_only:
+        include_paired = include_error_detection = False
     if epochs is not None and (type(epochs) is not int or epochs <= 0):
         raise ValueError("Epochs must be a positive integer.")
     if run_mode == "paper_full" and epochs is not None:
@@ -335,7 +368,9 @@ def run_batch(
         )
         missing = [
             ds_id for _, ds_id in queue
-            if ds_id != "semantic_error_detection" and not (archives / f"{ds_id}.tar.zst").is_file()
+            if not access_only and (ds_id == "operanet" or
+                (include_paired and ds_id in PAIRED_DATASETS - {"xrf55"}))
+            and not (archives / f"{ds_id}.tar.zst").is_file()
         ]
         if missing:
             print(f"Unreadable or missing archives in {archives}: {', '.join(missing)}. "
@@ -368,7 +403,9 @@ def run_batch(
         OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
         OCTOSENSE_T4_PROFILE="1" if run_mode == "free_t4_fast" else "0",
         OCTOSENSE_BATCH_CLEAN_EXTRACTED="1" if clean_extracted else "0",
-        OCTOSENSE_COLAB_RUN_MODE=run_mode or "",
+        OCTOSENSE_COLAB_RUN_MODE="free_t4_fast" if access_only else run_mode or "",
+        OCTOSENSE_RUN_MAIN_TRAINING="0",
+        OCTOSENSE_RUN_RFCRATE="0" if access_only else "1",
         OCTOSENSE_COLAB_EPOCHS=str(epochs) if epochs is not None else "",
     )
     child_env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -432,6 +469,10 @@ def run_batch(
             return payload
         if payload.get("dataset_id") != ds_id:
             return None
+        if payload.get("kind") == "dataset_access":
+            if summary_path != results_dir / ds_id / "runs" / (run_id or "") / f"{ds_id}_dataset_access.json":
+                return None
+            return _access_receipt(results_dir / ds_id, ds_id, run_id, candidate)
         if not _validate_extract_receipt(ds_id, payload.get("extract_receipt")):
             return None
         if ds_id == "operanet":
@@ -568,8 +609,13 @@ def run_batch(
 
         previous = runs_by_id.get(ds_id, {})
         paired_required = include_paired and ds_id in PAIRED_DATASETS
+        has_view = nb_path.is_file() and any(
+            cell.get("id", "").endswith("_dataset_access")
+            for cell in json.loads(nb_path.read_text())["cells"]
+        )
+        rfcrate_required = ds_id == "operanet" and not access_only
         reusable = False
-        if skip_completed and previous.get("status") == "passed":
+        if skip_completed and previous.get("status") == "passed" and (not access_only or has_view):
             try:
                 executed = executed_dir / nb_name
                 summary_payload = _valid_summary_payload(
@@ -587,6 +633,9 @@ def run_batch(
                     and summary_payload is not None
                     and summary_payload == previous.get("summary")
                 )
+                if reusable and has_view:
+                    preview = _access_receipt(ds_results_dir, ds_id, previous.get("run_id"), candidate)
+                    reusable = preview is not None and preview == previous.get("dataset_access")
                 if reusable:
                     saved_nb = nbformat.read(executed, as_version=4)
                     reusable = (
@@ -602,10 +651,11 @@ def run_batch(
                         and previous.get("paired_summary_sha256")
                         == _sha256(indexed_path(ds_results_dir, "paired_ae", previous["run_id"], "paired_summary.json"))
                     )
-                if reusable and ds_id != "semantic_error_detection":
+                requires_archive = (not has_view or rfcrate_required or paired_required and ds_id != "xrf55")
+                if reusable and ds_id != "semantic_error_detection" and requires_archive:
                     archive_path = drive_dataset_root / f"{ds_id}.tar.zst"
                     recorded_receipt = (
-                        summary_payload.get("extract_receipt")
+                        (previous.get("paired_input_archive") or summary_payload.get("extract_receipt"))
                         if isinstance(summary_payload, dict)
                         else None
                     )
@@ -620,10 +670,9 @@ def run_batch(
                             archive_receipt_payload(archive_path, recorded_wildcards)
                             == recorded_receipt
                         )
-                        if reusable and paired_required and ds_id == "xrf55":
-                            # Loose publisher arrays lack an archive fingerprint.
-                            source = previous["paired_summary"]["input_source"]
-                            reusable = source["kind"] == "archive"
+                if reusable and paired_required and ds_id == "xrf55":
+                    # Loose publisher arrays lack an archive fingerprint.
+                    reusable = previous["paired_summary"]["input_source"]["kind"] == "archive"
             except (OSError, ValueError, TypeError):
                 reusable = False
         if reusable:
@@ -639,20 +688,22 @@ def run_batch(
             _progress(pos, len(queue), f"{nb_name} — skipped, matching completed run")
             continue
 
-        if not nb_path.is_file():
+        if not nb_path.is_file() or (access_only and not has_view):
+            missing = not nb_path.is_file()
+            message = f"Notebook not found: {nb_path}" if missing else "Notebook has no DatasetView preview cell."
             entry = {
                 "dataset_id": ds_id,
                 "notebook": nb_name,
-                "status": "missing_notebook",
+                "status": "missing_notebook" if missing else "failed",
                 "batch_id": batch_id,
                 "batch_started_at": started_at,
                 "execution_mode": "fresh",
-                "error": f"Notebook not found: {nb_path}",
+                "error": message,
             }
             runs_by_id[ds_id] = entry
             _write_status(status_path, _build_status_payload(current=None))
-            print(f"[{pos}/{len(queue)}] MISSING {nb_path}", flush=True)
-            _progress(pos, len(queue), f"{nb_name} — failed, notebook missing")
+            print(f"[{pos}/{len(queue)}] {message}", flush=True)
+            _progress(pos, len(queue), f"{nb_name} — {message}")
             continue
 
         print(f"\n{'=' * 72}", flush=True)
@@ -679,6 +730,11 @@ def run_batch(
         child_env["OCTOSENSE_RUN_ID"] = run_id
         local_output = Path("/content/outputs") / ds_id / run_id
         child_env["OCTOSENSE_LOCAL_OUTPUT_DIR"] = str(local_output)
+        run_cache = Path("/content/datasets") / ds_id / run_id
+        if has_view and paired_required and clean_extracted:
+            child_env["OCTOSENSE_LOCAL_DATASET_BASE"] = str(run_cache)
+        else:
+            child_env.pop("OCTOSENSE_LOCAL_DATASET_BASE", None)
         source_notebook_sha256 = _sha256(nb_path)
         nb = nbformat.read(str(nb_path), as_version=4)
         for cell in nb.cells:
@@ -762,6 +818,12 @@ def run_batch(
             # Read just this run's record (or the legacy latest), never old contents.
             semantic_path = indexed_path(ds_results_dir, "runs", run_id, "semantic_error_audit.json")
             summary_files = [semantic_path] if semantic_path.is_file() else []
+        if has_view:
+            report_path = (
+                ds_results_dir / "rfcrate_uwb2" / run_id / "summary.json" if rfcrate_required
+                else ds_results_dir / "runs" / run_id / f"{ds_id}_dataset_access.json"
+            )
+            summary_files = [report_path] if report_path.is_file() else []
         summary_payload = (
             _valid_summary_payload(ds_id, summary_files[-1], run_id) if summary_files else None
         )
@@ -770,6 +832,13 @@ def run_batch(
             if summary_payload is not None
             else {"missing_summary": f"No fresh valid summary JSON written under {ds_results_dir}"}
         )
+        preview = summary_payload if has_view and not rfcrate_required else (
+            _access_receipt(ds_results_dir, ds_id, run_id, candidate) if has_view else None
+        )
+        if has_view and (preview is None or preview.get("kind") != "dataset_access"):
+            preview = None
+            summary_payload = None
+            missing_summary_err = {"missing_summary": "No valid DatasetView sample preview for this run."}
         paired_payload = (
             _paired_receipt(ds_id, nb_path, run_id, allow_blocked=True) if paired_required else None
         )
@@ -815,6 +884,12 @@ def run_batch(
         if paired_payload is not None:
             entry["paired_summary"] = paired_payload
             entry["paired_summary_sha256"] = _sha256(indexed_path(ds_results_dir, "paired_ae", run_id, "paired_summary.json"))
+        if preview is not None:
+            entry["dataset_access"] = preview
+            if paired_required and ds_id != "xrf55":
+                archive = drive_dataset_root / f"{ds_id}.tar.zst"
+                if archive.is_file():
+                    entry["paired_input_archive"] = archive_receipt_payload(archive, None)
         if ds_id == "xrf55":
             entry["main_status"] = "passed" if summary_payload is not None else "failed"
             entry["paired_status"] = (
@@ -827,7 +902,7 @@ def run_batch(
         runs_by_id[ds_id] = entry
 
         local_output = Path((summary_payload or {}).get("local_output_dir") or local_output)
-        if not local_output.exists():
+        if not has_view and not local_output.exists():
             local_output = Path("/content/outputs") / ds_id
         diagnostics_saved = True
         if status == "failed":
@@ -863,9 +938,14 @@ def run_batch(
 
         if clean_extracted:
             recorded_cache = (summary_payload or {}).get("local_dataset_cache")
-            cleanup_dirs = [] if ds_id == "hupr" else [
-                Path(recorded_cache) if recorded_cache else Path("/content/datasets") / ds_id,
-            ]
+            cleanup_dirs = []
+            if ds_id != "hupr":
+                if recorded_cache:
+                    cleanup_dirs.append(Path(recorded_cache))
+                elif has_view and paired_required:
+                    cleanup_dirs.append(run_cache)
+                elif not has_view and ds_id != "semantic_error_detection":
+                    cleanup_dirs.append(Path("/content/datasets") / ds_id)
             if diagnostics_saved:
                 cleanup_dirs.append(local_output)
             for local_dir in cleanup_dirs:
@@ -922,7 +1002,7 @@ def main() -> int:
     parser.add_argument("--include-error-detection", action="store_true", default=False)
     parser.add_argument("--include-paired", action="store_true", default=False)
     parser.add_argument("--batch-id", help=argparse.SUPPRESS)
-    parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full"))
+    parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full", "dataset_access"))
     parser.add_argument(
         "--epochs", type=int, help="Positive epoch budget applied to all selected training runs"
     )
