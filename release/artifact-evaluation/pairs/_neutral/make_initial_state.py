@@ -35,12 +35,14 @@ _WEIGHT_NORM_WARNING = (
 def _cli_initialization_warnings(pair_key: str):
     """Quiet only RFNet's initialization deprecation, respecting explicit -W options."""
     with warnings.catch_warnings():
-        if pair_key.endswith("_rfnet") and not sys.warnoptions:
+        if pair_key.endswith("_rfnet"):
             warnings.filterwarnings(
                 "ignore",
                 message=re.escape(_WEIGHT_NORM_WARNING) + "$",
                 category=FutureWarning,
                 module=r"torch\.nn\.utils\.weight_norm$",
+                # Earlier user/library policies retain their original precedence.
+                append=True,
             )
         yield
 
