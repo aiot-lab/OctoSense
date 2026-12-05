@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import tarfile
 import sys
 import tempfile
@@ -91,68 +90,56 @@ def prepare_hupr_t4_archive(archive, *, cache_parent, capture_ids=None, emit=Non
     from _neutral.t4_subset import t4_split_caps
     reserve = sum(t4_split_caps("hupr").values()) * 64 * 64 * 8 * 2 * 8 + 1024**3
     try:
-        with subprocess.Popen(["zstd", "-dc", str(archive)], stdout=subprocess.PIPE) as process:
-            try:
-                with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=1024**2) as tar:
-                    for member in tar:
-                        name = PurePosixPath(member.name)
-                        if name.is_absolute() or ".." in name.parts:
-                            raise ValueError(f"Unsafe HuPR archive member: {member.name}")
-                        kind = name.parent.name
-                        wanted = ((kind == "annotations" and name.name in annotations)
-                                  or (kind == "radar_maps" and name.name in maps))
-                        if not wanted:
+        from colab_archive_progress import decompress_zstd
+        with decompress_zstd(archive, emit=emit, label="Preparing HuPR annotations and captures") as decoded:
+            with tarfile.open(fileobj=decoded, mode="r|", bufsize=1024**2) as tar:
+                for member in tar:
+                    name = PurePosixPath(member.name)
+                    if name.is_absolute() or ".." in name.parts:
+                        raise ValueError(f"Unsafe HuPR archive member: {member.name}")
+                    kind = name.parent.name
+                    wanted = ((kind == "annotations" and name.name in annotations)
+                              or (kind == "radar_maps" and name.name in maps))
+                    if not wanted:
+                        continue
+                    key = (kind, name.name)
+                    member_prefix = name.parts[:-2]
+                    if key in seen or (prefix is not None and prefix != member_prefix):
+                        raise ValueError(f"Conflicting HuPR archive member: {member.name}")
+                    if not member.isfile():
+                        raise ValueError(f"HuPR selected member must be a regular file: {member.name}")
+                    if member.size <= 0 or (kind == "annotations" and member.size > 512 * 1024**2):
+                        raise ValueError(f"Invalid HuPR selected member size: {member.name}")
+                    prefix = member_prefix
+                    seen.add(key)
+                    if kind == "radar_maps":
+                        if not owner.streaming_fallback and shutil.disk_usage(parent).free < member.size + reserve:
+                            owner.streaming_fallback = True
+                            shutil.rmtree(owner.path / "radar_maps", ignore_errors=True)
+                            sizes.clear()
+                            if emit:
+                                emit("line", "HuPR shared capture cache does not fit; retaining annotations and "
+                                     "falling back to one-capture streaming. Later stages will reread the archive.")
+                        if owner.streaming_fallback:
                             continue
-                        key = (kind, name.name)
-                        member_prefix = name.parts[:-2]
-                        if key in seen or (prefix is not None and prefix != member_prefix):
-                            raise ValueError(f"Conflicting HuPR archive member: {member.name}")
-                        if not member.isfile():
-                            raise ValueError(f"HuPR selected member must be a regular file: {member.name}")
-                        if member.size <= 0 or (kind == "annotations" and member.size > 512 * 1024**2):
-                            raise ValueError(f"Invalid HuPR selected member size: {member.name}")
-                        prefix = member_prefix
-                        seen.add(key)
-                        if kind == "radar_maps":
-                            if not owner.streaming_fallback and shutil.disk_usage(parent).free < member.size + reserve:
-                                owner.streaming_fallback = True
-                                shutil.rmtree(owner.path / "radar_maps", ignore_errors=True)
-                                sizes.clear()
-                                if emit:
-                                    emit("line", "HuPR shared capture cache does not fit; retaining annotations and "
-                                         "falling back to one-capture streaming. Later stages will reread the archive.")
-                            if owner.streaming_fallback:
-                                continue
-                        elif shutil.disk_usage(parent).free < member.size + 1024**3:
-                            raise OSError("Insufficient local space for HuPR annotations and minimum staging reserve")
-                        destination = owner.path / kind / name.name
-                        destination.parent.mkdir(exist_ok=True)
-                        with tar.extractfile(member) as source, destination.open("wb") as target:
-                            shutil.copyfileobj(source, target, length=1024**2)
-                        if destination.stat().st_size != member.size:
-                            raise OSError(f"Truncated HuPR archive member: {member.name}")
-                        if kind == "radar_maps":
-                            sizes[str(maps[name.name])] = member.size
-                        if emit:
-                            emit("progress", "Preparing HuPR annotations and shared captures",
-                                 completed=len(seen), total=len(selected) + len(annotations))
-                # tar EOF is not zstd EOF; finish the checksum verification.
-                while process.stdout.read(1024**2):
-                    pass
-                if process.wait():
-                    raise OSError(f"Could not decompress the shared HuPR archive: {archive}")
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.stdout.close()
-        expected = {("annotations", name) for name in annotations} | {("radar_maps", name) for name in maps}
-        if seen != expected:
-            raise FileNotFoundError(f"HuPR archive is missing selected members: {sorted(expected - seen)}")
-        counts = hupr_selected_captures(owner.path, selected)
-        if set(counts) != selected:
-            raise ValueError("HuPR selected captures must all have nonempty official annotations")
-        if archive_identity(archive) != source_identity:
-            raise OSError("HuPR archive changed while preparing the shared capture cache")
+                    elif shutil.disk_usage(parent).free < member.size + 1024**3:
+                        raise OSError("Insufficient local space for HuPR annotations and minimum staging reserve")
+                    destination = owner.path / kind / name.name
+                    destination.parent.mkdir(exist_ok=True)
+                    with tar.extractfile(member) as source, destination.open("wb") as target:
+                        shutil.copyfileobj(source, target, length=1024**2)
+                    if destination.stat().st_size != member.size:
+                        raise OSError(f"Truncated HuPR archive member: {member.name}")
+                    if kind == "radar_maps":
+                        sizes[str(maps[name.name])] = member.size
+            expected = {("annotations", name) for name in annotations} | {("radar_maps", name) for name in maps}
+            if seen != expected:
+                raise FileNotFoundError(f"HuPR archive is missing selected members: {sorted(expected - seen)}")
+            counts = hupr_selected_captures(owner.path, selected)
+            if set(counts) != selected:
+                raise ValueError("HuPR selected captures must all have nonempty official annotations")
+            if archive_identity(archive) != source_identity:
+                raise OSError("HuPR archive changed while preparing the shared capture cache")
         if not owner.streaming_fallback:
             (owner.path / "capture_receipt.json").write_text(json.dumps({"source": source_identity, "sizes": sizes}))
             os.environ[CAPTURE_CACHE_ENV] = str(owner.path)

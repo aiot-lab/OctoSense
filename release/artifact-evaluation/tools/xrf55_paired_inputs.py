@@ -6,12 +6,13 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
 import numpy as np
+
+from colab_t4_archives import T4_ARCHIVES
 
 _SCENES = ("Scene1", "Scene1-part2")
 _SCENE_ALIASES = {
@@ -31,6 +32,16 @@ _EXPECTED_SAMPLES = frozenset(
     for action in range(1, 56)
     for trial in range(1, 21)
 )
+
+
+def paired_archives(t4: bool) -> tuple[str, ...]:
+    return (T4_ARCHIVES["xrf55"], *PAIR_ARCHIVES) if t4 else PAIR_ARCHIVES
+
+
+def _loose_candidates(shared_root: Path) -> tuple[Path, ...]:
+    if os.environ.get("OCTOSENSE_T4_PROFILE") == "1" and (shared_root / T4_ARCHIVES["xrf55"]).is_file():
+        return ()
+    return (shared_root, *(shared_root / name for name in _LOOSE_ROOTS))
 
 
 def _selected_samples() -> frozenset[tuple[int, int, int]]:
@@ -163,56 +174,34 @@ def _published_scene_dirs(root: Path) -> tuple[Path, Path] | None:
 
 def _extract_archive(archive: Path, destination: Path, emit) -> None:
     """Copy the two publisher Wi-Fi trees, retaining no other modalities or scenes."""
-    count = 0
     selected = _selected_samples()
     for scene in _SCENES:
         (destination / scene / "WiFi").mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryFile() as error_log:
-        with subprocess.Popen(
-            ["zstd", "-dc", str(archive.resolve())], stdout=subprocess.PIPE, stderr=error_log
-        ) as proc:
-            assert proc.stdout is not None
-            try:
-                with tarfile.open(fileobj=proc.stdout, mode="r|", bufsize=1024**2) as stream:
-                    for entry in stream:
-                        parts = PurePosixPath(entry.name).parts
-                        if len(parts) < 3 or parts[-2] != "WiFi" or not parts[-1].endswith(".npy"):
-                            continue
-                        scene = _SCENE_ALIASES.get(parts[-3])
-                        if scene is None:
-                            continue
-                        match = _SAMPLE_NAME.fullmatch(parts[-1])
-                        if (
-                            not entry.isfile()
-                            or match is None
-                            or tuple(map(int, match.groups())) not in _EXPECTED_SAMPLES
-                        ):
-                            raise ValueError(f"Invalid XRF55 Table 2 archive member: {entry.name}")
-                        if tuple(map(int, match.groups())) not in selected:
-                            continue
-                        target = destination / scene / "WiFi" / parts[-1]
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        content = stream.extractfile(entry)
-                        assert content is not None
-                        with content, target.open("xb") as output:
-                            shutil.copyfileobj(content, output, 1024**2)
-                        count += 1
-                        if count % 1000 == 0:
-                            emit(
-                                "progress",
-                                "Extracting XRF55 Table 2 Wi-Fi features",
-                                completed=count,
-                                total=len(selected),
-                            )
-                while proc.stdout.read(1024**2):
-                    pass
-            except BaseException:
-                proc.terminate()
-                raise
-            if proc.wait() != 0:
-                error_log.seek(0)
-                error = error_log.read().decode(errors="replace").strip()
-                raise OSError(f"Unable to read {archive.name}: {error}")
+    from colab_archive_progress import decompress_zstd
+    with decompress_zstd(archive, emit=emit, label="Extracting XRF55 Wi-Fi features") as decoded:
+        with tarfile.open(fileobj=decoded, mode="r|", bufsize=1024**2) as stream:
+            for entry in stream:
+                parts = PurePosixPath(entry.name).parts
+                if len(parts) < 3 or parts[-2] != "WiFi" or not parts[-1].endswith(".npy"):
+                    continue
+                scene = _SCENE_ALIASES.get(parts[-3])
+                if scene is None:
+                    continue
+                match = _SAMPLE_NAME.fullmatch(parts[-1])
+                if (
+                    not entry.isfile()
+                    or match is None
+                    or tuple(map(int, match.groups())) not in _EXPECTED_SAMPLES
+                ):
+                    raise ValueError(f"Invalid XRF55 Table 2 archive member: {entry.name}")
+                if tuple(map(int, match.groups())) not in selected:
+                    continue
+                target = destination / scene / "WiFi" / parts[-1]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                content = stream.extractfile(entry)
+                assert content is not None
+                with content, target.open("xb") as output:
+                    shutil.copyfileobj(content, output, 1024**2)
 
 
 def _valid_archive_cache(destination: Path, receipt: dict) -> bool:
@@ -255,7 +244,7 @@ def prepare_xrf55_paired_inputs(
     expanded_bytes = _expanded_bytes()
     errors = []
     workspace.mkdir(parents=True, exist_ok=True)
-    for root in (shared_root, *(shared_root / name for name in _LOOSE_ROOTS)):
+    for root in _loose_candidates(shared_root):
         paths = _published_scene_dirs(root)
         if paths is None:
             continue
@@ -293,7 +282,7 @@ def prepare_xrf55_paired_inputs(
         except (OSError, ValueError) as error:
             errors.append(f"{root.name}: {error}")
 
-    for name in PAIR_ARCHIVES:
+    for name in paired_archives(selection["profile"] == "t4"):
         archive = shared_root / name
         if not archive.is_file():
             continue
@@ -333,7 +322,7 @@ def prepare_xrf55_paired_inputs(
                         f"· selected features {expanded_bytes / 1024**3:.2f} GiB",
                     )
                 free = shutil.disk_usage(workspace).free
-                if name == PAIR_ARCHIVE_NAME and free < expanded_bytes:
+                if name in (T4_ARCHIVES["xrf55"], PAIR_ARCHIVE_NAME) and free < expanded_bytes:
                     raise InsufficientXRF55Space(
                         f"XRF55 Table 2 needs {expanded_bytes / 1024**3:.2f} GiB "
                         f"for published features; only {free / 1024**3:.2f} GiB is free. "
@@ -361,6 +350,8 @@ def prepare_xrf55_paired_inputs(
         except InsufficientXRF55Space:
             raise
         except (OSError, ValueError, tarfile.TarError) as error:
+            if name == T4_ARCHIVES["xrf55"]:
+                raise
             errors.append(f"{name}: {error}")
 
     detail = " | ".join(errors)
@@ -380,11 +371,11 @@ PAIR_EXPANDED_BYTES = 71_284_224_000
 
 def inspect_xrf55_paired_inputs(shared_root: Path) -> tuple[None, dict]:
     """Check source metadata without reading arrays or expanding an archive."""
-    for root in (shared_root, *(shared_root / name for name in _LOOSE_ROOTS)):
+    for root in _loose_candidates(shared_root):
         if _published_scene_dirs(root) is not None:
             return None, {"kind": "directory", "path": str(root)}
     # The raw capture archive alone does not establish published-feature availability.
-    for name in PAIR_ARCHIVES[:-1]:
+    for name in paired_archives(os.environ.get("OCTOSENSE_T4_PROFILE") == "1")[:-1]:
         archive = shared_root / name
         if archive.is_file() and archive.stat().st_size > 0:
             return None, {

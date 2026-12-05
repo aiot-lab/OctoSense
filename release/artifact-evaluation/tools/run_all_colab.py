@@ -33,7 +33,8 @@ if str(TOOLS_DIR) not in sys.path:
 from candidate_runtime import archive_receipt_payload, identify_candidate  # noqa: E402
 from colab_storage import atomic_json, indexed_path, remove_owned_cache  # noqa: E402
 from colab_events import EVENT_PATH, EVENT_STREAM, follow_events, log_event  # noqa: E402
-from xrf55_paired_inputs import PAIR_ARCHIVE_MEMBERS, PAIR_ARCHIVES  # noqa: E402
+from colab_t4_archives import T4_ARCHIVES, dataset_archive  # noqa: E402
+from xrf55_paired_inputs import PAIR_ARCHIVE_MEMBERS, paired_archives  # noqa: E402
 
 _HEX64_CHARS = frozenset("0123456789abcdef")
 _HEAD_TAIL_WINDOW_BYTES = 4 * 1024 * 1024
@@ -69,7 +70,9 @@ def _validate_extract_receipt(ds_id: str, receipt: object) -> bool:
         return False
     if receipt.get("owner") != "octosense_colab_ae":
         return False
-    if receipt.get("archive") != f"{ds_id}.tar.zst":
+    if receipt.get("archive") != f"{ds_id}.tar.zst" and (
+        ds_id not in {"hupr", "widar3"} or receipt.get("archive") != T4_ARCHIVES[ds_id]
+    ):
         return False
     size = receipt.get("archive_size")
     if type(size) is not int or size <= 0:
@@ -370,7 +373,7 @@ def run_batch(
             ds_id for _, ds_id in queue
             if not access_only and (ds_id == "operanet" or
                 (include_paired and ds_id in PAIRED_DATASETS - {"xrf55"}))
-            and not (archives / f"{ds_id}.tar.zst").is_file()
+            and not dataset_archive(archives, ds_id, t4=run_mode == "free_t4_fast").is_file()
         ]
         if missing:
             print(f"Unreadable or missing archives in {archives}: {', '.join(missing)}. "
@@ -553,9 +556,11 @@ def run_batch(
                     return None
                 source_path = Path(source["path"])
                 if source.get("kind") == "archive":
-                    expected_paths = (drive_dataset_root / name for name in PAIR_ARCHIVES)
+                    expected_paths = tuple(drive_dataset_root / name for name in paired_archives(run_mode == "free_t4_fast"))
                     if (
                         source_path not in expected_paths
+                        or (expected_paths[0].name == T4_ARCHIVES["xrf55"]
+                            and expected_paths[0].is_file() and source_path != expected_paths[0])
                         or source.get("receipt")
                         != archive_receipt_payload(source_path, list(PAIR_ARCHIVE_MEMBERS))
                     ):
@@ -653,7 +658,7 @@ def run_batch(
                     )
                 requires_archive = (not has_view or rfcrate_required or paired_required and ds_id != "xrf55")
                 if reusable and ds_id != "semantic_error_detection" and requires_archive:
-                    archive_path = drive_dataset_root / f"{ds_id}.tar.zst"
+                    archive_path = dataset_archive(drive_dataset_root, ds_id, t4=run_mode == "free_t4_fast")
                     recorded_receipt = (
                         (previous.get("paired_input_archive") or summary_payload.get("extract_receipt"))
                         if isinstance(summary_payload, dict)
@@ -887,7 +892,7 @@ def run_batch(
         if preview is not None:
             entry["dataset_access"] = preview
             if paired_required and ds_id != "xrf55":
-                archive = drive_dataset_root / f"{ds_id}.tar.zst"
+                archive = dataset_archive(drive_dataset_root, ds_id, t4=run_mode == "free_t4_fast")
                 if archive.is_file():
                     entry["paired_input_archive"] = archive_receipt_payload(archive, None)
         if ds_id == "xrf55":

@@ -47,6 +47,8 @@ Keep the default settings for an initial run. Dataset notebooks expose task or m
 
 ## Data inputs
 
+In the default T4 profile, Widar3.0, HuPR and XRF55 Table 2 prefer their respective `*_t4_default_v1.tar.zst` archives in the shared datasets folder. The original archives also work. **All samples** and **Paper protocol** use the full sources.
+
 The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published archive layout, including metadata and annotation files used to index the signals.
 
 - The semantic checks use synthetic samples by default. Their optional real-data mode reads Widar3, HuPR, and WidarGait.

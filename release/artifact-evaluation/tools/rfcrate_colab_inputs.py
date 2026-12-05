@@ -92,29 +92,22 @@ def _author_preparation(notebook):
 def _stage_csv(archive, target, expected):
     target.mkdir()
     sizes = {}
-    with subprocess.Popen(["zstd", "-dc", str(archive)], stdout=subprocess.PIPE) as proc:
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-                for member in tar:
-                    name = Path(member.name).name
-                    if name not in expected or not member.isfile():
-                        continue
-                    if name in sizes:
-                        raise ValueError(f"Duplicate UWB2 file in archive: {name}")
-                    # Write only the known basenames into the staging directory.
-                    with tar.extractfile(member) as source, (target / name).open("xb") as output:
-                        shutil.copyfileobj(source, output)
-                    sizes[name] = member.size
-            # Some tar writers pad the stream beyond the end marker.
-            while proc.stdout.read(1024 * 1024):
-                pass
-        finally:
-            proc.stdout.close()
-        if proc.wait():
-            raise RuntimeError("Failed to decompress the OPERAnet archive")
-    missing = sorted(name for name in expected if not sizes.get(name))
-    if missing:
-        raise ValueError(f"Missing or empty UWB2 source CSVs: {missing}")
+    from colab_archive_progress import decompress_zstd
+
+    with decompress_zstd(archive, label=f"Extracting {archive.name}") as decoded:
+        with tarfile.open(fileobj=decoded, mode="r|") as tar:
+            for member in tar:
+                name = Path(member.name).name
+                if name not in expected or not member.isfile():
+                    continue
+                if name in sizes:
+                    raise ValueError(f"Duplicate UWB2 file in archive: {name}")
+                with tar.extractfile(member) as source, (target / name).open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                sizes[name] = member.size
+        missing = sorted(name for name in expected if not sizes.get(name))
+        if missing:
+            raise ValueError(f"Missing or empty UWB2 source CSVs: {missing}")
 
 
 def _file_identity(path):
