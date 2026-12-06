@@ -125,6 +125,10 @@ if not len(loaders["train"]):
     raise ValueError("The training split yields no batches")
 
 model = build_hupr_stfnet()
+# The fixed spectral kernels are buffers and do not participate in optimizer updates.
+for name, buffer in model.named_buffers():
+    if name.rsplit(".", 1)[-1].startswith("_paired_patch_kernel_"):
+        buffer.requires_grad_(False)
 initial_state_sha256 = harness.load_initial_state(model, args.initial_state, seed=cfg["seed"])
 model.to(device)
 optimizer = torch.optim.AdamW(
