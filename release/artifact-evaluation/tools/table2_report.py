@@ -43,11 +43,12 @@ def render_table2_report(
         selected_datasets.split() if isinstance(selected_datasets, str) else selected_datasets or []
     )
     runner = _load_module("_table2_batch_runner", ae / "tools/run_all_colab.py")
-    aliases = dict((*runner.ORDERED_NOTEBOOKS, runner.ERROR_DETECTION_NOTEBOOK))
+    aliases = dict((*runner.ORDERED_NOTEBOOKS, runner.ERROR_DETECTION_NOTEBOOK, runner.WIFI_SWAP_NOTEBOOK))
     requested = {aliases.get(item, item) for item in requested}
     selected = set(status["selected_datasets"])
     expected = requested or set(aliases.values())
-    if selected - {"semantic_error_detection"} != expected - {"semantic_error_detection"}:
+    feature_notebooks = {"semantic_error_detection", "wifi_swap"}
+    if selected - feature_notebooks != expected - feature_notebooks:
         raise ValueError("Batch selected datasets differ from this notebook")
     runs = {item["dataset_id"]: item for item in status["runs"]}
     protocols = {key: harness.load_protocol(key)[0] for key in harness.list_protocol_keys()}

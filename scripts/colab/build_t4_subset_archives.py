@@ -22,7 +22,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 PAIRS = ROOT / "release/artifact-evaluation/pairs"
-NAMES = {name: f"{name}_t4_default_v1.tar.zst" for name in ("widar3", "xrf55", "hupr")}
+NAMES = {name: f"{name}_t4_default_v1.tar.zst" for name in ("widar3", "xrf55", "hupr", "widargait")}
 BLOCK = 1024 * 1024
 
 
@@ -129,7 +129,7 @@ def safe_name(name):
 
 def relative_name(dataset, name):
     parts = safe_name(name).parts
-    markers = {"widar3": ("CSI",), "hupr": ("annotations", "radar_maps"),
+    markers = {"widar3": ("CSI",), "widargait": ("CSI",), "hupr": ("annotations", "radar_maps"),
                "xrf55": ("Scene1", "Scene1-part2", "Scene1_part2")}[dataset]
     positions = [i for i, part in enumerate(parts) if part in markers]
     if len(positions) > 1:
@@ -189,7 +189,13 @@ class Selection:
         self.seen = set()
         self.identities = set()
         self.policy = subset_policy()
-        if dataset == "xrf55":
+        if dataset == "widargait":
+            from widargait_compact_selection import select
+            split = protocol("widargait_stfnet")
+            if any(protocol(key) != split for key in ("widargait_rfnet", "widargait_units")):
+                raise ValueError("WidarGait pair split protocols differ")
+            self.expected, self.records, self.compact_manifest = select(source, self.policy, split)
+        elif dataset == "xrf55":
             self.expected = self.policy.xrf55_selected_keys()
         elif dataset == "hupr":
             captures = self.policy.hupr_capture_ids(protocol("hupr_resnet18")["file_indexes"], active=True)
@@ -205,7 +211,7 @@ class Selection:
     def wanted(self, rel, size):
         if not rel:
             return False
-        if self.dataset == "hupr":
+        if self.dataset in ("hupr", "widargait"):
             return rel in self.expected
         if self.dataset == "xrf55":
             match = re.fullmatch(r"(?:Scene1|Scene1-part2)/WiFi/(\d+)_(\d+)_(\d+)\.npy", rel)
@@ -245,7 +251,7 @@ class Selection:
     def validate(self):
         if self.dataset == "xrf55":
             missing = self.expected - self.identities
-        elif self.dataset == "hupr":
+        elif self.dataset in ("hupr", "widargait"):
             missing = self.expected - self.seen
         else:
             missing = {"metas.csv"} - self.seen
@@ -314,7 +320,10 @@ def build(dataset, source, output_dir, level=3):
     pending = Path(pending_name)
     try:
         with encoded(pending, level) as stream, tarfile.open(fileobj=stream, mode="w|", format=tarfile.PAX_FORMAT) as target:
-            for name, size, regular, opener in source_entries(source):
+            input_root = source / "CSI" if dataset == "widargait" else source
+            for name, size, regular, opener in source_entries(input_root):
+                if dataset == "widargait":
+                    name = f"CSI/{name}"
                 rel = relative_name(dataset, name)
                 if not selection.wanted(rel, size):
                     continue
@@ -332,6 +341,15 @@ def build(dataset, source, output_dir, level=3):
                 files.append({"path": destination, "source_path": name, "size": size, "sha256": reader.digest.hexdigest()})
                 if len(files) % 100 == 0:
                     print(f"Packed {len(files)} files, {sum(item['size'] for item in files):,} source bytes", flush=True)
+            if dataset == "widargait":
+                compact = selection.compact_manifest
+                compact["files"] = [dict(selection.records[item["source_path"]], size=item["size"], sha256=item["sha256"]) for item in files]
+                data = (json.dumps(compact, sort_keys=True, indent=2) + "\n").encode()
+                entry = tarfile.TarInfo("widargait/t4_subset.json")
+                entry.size, entry.mode, entry.mtime = len(data), 0o644, 0
+                target.addfile(entry, io.BytesIO(data))
+                files.append({"path": entry.name, "source_path": None, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+
         selection.validate()
         manifest = {"version": 1, "dataset": dataset, "profile": "default_t4", "source": str(source),
                     "archive": output.name, "files": files, "policy_sha256": file_sha256(PAIRS / "_neutral/t4_subset.py"),

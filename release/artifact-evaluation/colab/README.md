@@ -9,7 +9,7 @@ Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoS
 | Goal | Notebook and action | Paper |
 | --- | --- | --- |
 | Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb), choose the run scope and training budget, then choose **Runtime → Run all**. The default previews all ten datasets and runs the selected training experiments for three epochs. Choose **All samples** for full splits or **Paper protocol** for recorded epoch counts. | Section 4, Table 1; Section 5 |
-| Switch datasets and models | In [00_wifi_dataset_model_swap.ipynb](./00_wifi_dataset_model_swap.ipynb), run Cell 1, select a dataset and model in Cell 2, then run Cells 2–5. Repeat Cells 2–5 after changing the selection. | Section 3.3 |
+| Switch datasets and models | In [00_wifi_dataset_model_swap.ipynb](./00_wifi_dataset_model_swap.ipynb), run Cell 1, select a dataset and model in Cell 2, then run Cells 2–5. Repeat Cells 2–5 after changing the selection. Full suite also runs a three-configuration example and shows its measured results in the batch report. | Section 3.3 |
 | Inspect semantic checks | Run [00_semantic_error_detection.ipynb](./00_semantic_error_detection.ipynb) with its default mode and view the report in Cell 5. | Section 5, Fig. 10 |
 | Run paired experiments | **Run Table 2 paired benchmarks** is enabled by default in batch and standalone runs. In a standalone dataset notebook with a comparison, run Cells 1–2, then run Cell 7. With OctoSense runs first, followed by Without OctoSense. | Section 5, Table 2 |
 | Reproduce RF-CRATE | Run [07_operanet.ipynb](./07_operanet.ipynb). It uses UWB2 inputs prepared by OctoSense first, followed by the original preparation. Both routes use the released RF-CRATE trainer. The **Full suite** and **Paper protocol** scopes include this experiment. | Section 5, Published Work Reproduction |
@@ -20,9 +20,11 @@ Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoS
 | --- | --- |
 | **Dataset access** | Open the packaged DatasetView for each selected dataset and display up to ten randomly sampled metadata rows. This scope runs on CPU. |
 | **Quick review** | Semantic checks and the OctoNet notebook, including its Table 2 comparison when enabled. |
-| **Full suite** | All ten dataset notebooks with T4 sample budgets, semantic checks, both RF-CRATE UWB2 routes, and all 13 Table 2 comparisons when enabled. |
+| **Full suite** | All ten dataset notebooks with T4 sample budgets, semantic checks, both RF-CRATE UWB2 routes, the three-configuration Wi-Fi switching demonstration, and all 13 Table 2 comparisons when enabled. |
 | **All samples** | Full splits with the selected epoch budget. |
 | **Paper protocol** | The full experiment set with each experiment's recorded training configuration. |
+
+The Wi-Fi switching demonstration uses the same short sample profile for its three configurations in every suite scope. It uses the selected epoch budget, or three epochs in Paper protocol.
 
 The global training presets set the epoch budget for trainable experiments. Choose **quickstart** for 1, **fast** for 3 (default), **full** for 30, or **custom** and enter a positive number. **Paper protocol** uses the recorded epochs. `RUN_PAIRED_EXP` controls the Table 2 comparisons for the selected dataset notebooks. Unchecking it skips the Table 2 runs.
 
@@ -47,7 +49,7 @@ Keep the default settings for an initial run. Dataset notebooks expose task or m
 
 ## Data inputs
 
-In the default T4 profile, Widar3.0, HuPR and XRF55 Table 2 prefer their respective `*_t4_default_v1.tar.zst` archives in the shared datasets folder. The original archives also work. **All samples** and **Paper protocol** use the full sources.
+In the default T4 profile, Widar3.0, WidarGait, HuPR and XRF55 Table 2 prefer their respective `*_t4_default_v1.tar.zst` archives in the shared datasets folder. The original archives also work. **All samples** and **Paper protocol** use the full sources.
 
 The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published archive layout, including metadata and annotation files used to index the signals.
 
@@ -62,5 +64,7 @@ The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published arc
 ## Find the generated outputs
 
 By default, the batch writes to `MyDrive/OctoSense-results/<scope>/<budget>/`. That directory contains `batch_run_status.json`, `executed_notebooks/`, and the per-dataset results. Each dataset notebook prints the report location before batch cleanup. Paired reports and diagnostic logs are stored under the dataset's `paired_ae/` and `diagnostics/` directories.
+
+The final batch cell displays Table 1, Fig. 10, Table 2, RF-CRATE and the Wi-Fi switching demonstration. It reads the reports indexed by the current batch and marks verified reused results. A private copy is saved under `batches/<batch_id>/results.html` with its machine-readable `results.json`.
 
 RF-CRATE writes `operanet/rfcrate_uwb2/<run_id>/summary.json` under the results directory. The semantic-check notebook prints its report path in Cell 5.

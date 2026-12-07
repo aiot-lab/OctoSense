@@ -94,6 +94,11 @@ def xrf55_indices(sample_ids, split, seed=41):
 
 def subset_views(splits, dataset, seed=41, *, fixed_xrf55=False):
     """Select OctoSense views through metadata only; no framework import here."""
+    if dataset == "widargait":
+        from _neutral.widargait_subset import restore_views
+        restored = restore_views(splits, seed=seed, active=enabled(), caps=t4_split_caps(dataset))
+        if restored is not None:
+            return restored
     caps = t4_split_caps(dataset) if enabled() else {}
     result = dict(splits)
     for name, view in splits.items():
@@ -111,6 +116,11 @@ def subset_views(splits, dataset, seed=41, *, fixed_xrf55=False):
 
 def subset_reference(splits, split_ids, labels, dataset, seed=41):
     """Select independent PyTorch datasets using the same metadata selector."""
+    if dataset == "widargait":
+        from _neutral.widargait_subset import restore_reference
+        restored = restore_reference(splits, seed=seed, active=enabled(), caps=t4_split_caps(dataset))
+        if restored is not None:
+            return restored
     caps = t4_split_caps(dataset) if enabled() else {}
     if not caps:
         return splits, split_ids

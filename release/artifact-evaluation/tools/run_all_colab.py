@@ -46,6 +46,8 @@ ERROR_DETECTION_NOTEBOOK: tuple[str, str] = (
     "semantic_error_detection",
 )
 
+WIFI_SWAP_NOTEBOOK = ("00_wifi_dataset_model_swap.ipynb", "wifi_swap")
+
 # Ordered from smallest effective archive to largest across the 10 paper-supported datasets.
 ORDERED_NOTEBOOKS: tuple[tuple[str, str], ...] = (
     ("10_falldar.ipynb", "falldar"),
@@ -71,7 +73,7 @@ def _validate_extract_receipt(ds_id: str, receipt: object) -> bool:
     if receipt.get("owner") != "octosense_colab_ae":
         return False
     if receipt.get("archive") != f"{ds_id}.tar.zst" and (
-        ds_id not in {"hupr", "widar3"} or receipt.get("archive") != T4_ARCHIVES[ds_id]
+        ds_id not in {"hupr", "widar3", "widargait"} or receipt.get("archive") != T4_ARCHIVES[ds_id]
     ):
         return False
     size = receipt.get("archive_size")
@@ -277,6 +279,7 @@ def run_batch(
     cell_timeout: int = 3600,
     clean_extracted: bool = True,
     include_error_detection: bool = False,
+    include_wifi_swap: bool = False,
     include_paired: bool = False,
     run_mode: str | None = None,
     epochs: int | None = None,
@@ -286,7 +289,7 @@ def run_batch(
         raise ValueError(f"Unknown notebook run mode: {run_mode}")
     access_only = run_mode == "dataset_access"
     if access_only:
-        include_paired = include_error_detection = False
+        include_paired = include_error_detection = include_wifi_swap = False
     if epochs is not None and (type(epochs) is not int or epochs <= 0):
         raise ValueError("Epochs must be a positive integer.")
     if run_mode == "paper_full" and epochs is not None:
@@ -339,6 +342,8 @@ def run_batch(
         if include_error_detection
         else ORDERED_NOTEBOOKS
     )
+    if include_wifi_swap:
+        all_notebooks = (*all_notebooks, WIFI_SWAP_NOTEBOOK)
     selected_set = set(selected_datasets) if selected_datasets else None
     if selected_set is not None:
         valid_selectors = {ds_id for _, ds_id in all_notebooks} | {
@@ -408,6 +413,7 @@ def run_batch(
         OCTOSENSE_BATCH_CLEAN_EXTRACTED="1" if clean_extracted else "0",
         OCTOSENSE_COLAB_RUN_MODE="free_t4_fast" if access_only else run_mode or "",
         OCTOSENSE_RUN_MAIN_TRAINING="0",
+        OCTOSENSE_WIFI_REUSE="1" if skip_completed else "0",
         OCTOSENSE_RUN_RFCRATE="0" if access_only else "1",
         OCTOSENSE_COLAB_EPOCHS=str(epochs) if epochs is not None else "",
     )
@@ -422,7 +428,7 @@ def run_batch(
 
     started_at = datetime.now(UTC).isoformat()
     runs_by_id: dict[str, dict[str, Any]] = dict(previous_runs)
-    canonical_ids = [ds_id for _, ds_id in (ERROR_DETECTION_NOTEBOOK, *ORDERED_NOTEBOOKS)]
+    canonical_ids = [ds_id for _, ds_id in (ERROR_DETECTION_NOTEBOOK, *ORDERED_NOTEBOOKS, WIFI_SWAP_NOTEBOOK)]
     canonical_id_set = set(canonical_ids)
 
     def _build_status_payload(*, current: str | None) -> dict[str, Any]:
@@ -438,6 +444,7 @@ def run_batch(
             "candidate_sha256": candidate,
             "candidate_wheel": wheel.name if wheel else None,
             "include_paired": include_paired,
+            "include_wifi_swap": any(d == "wifi_swap" for _, d in queue),
             "selected_datasets": [ds_id for _, ds_id in queue],
             "run_config": run_config,
             "passed": sum(1 for v in all_runs if v.get("status") == "passed"),
@@ -470,6 +477,11 @@ def run_batch(
             ):
                 return None
             return payload
+        if ds_id == "wifi_swap":
+            from wifi_swap_demo import validate_summary
+            if not run_id or summary_path != indexed_path(results_dir / ds_id, "runs", run_id, "wifi_swap_summary.json"):
+                return None
+            return payload if validate_summary(payload, candidate, run_id, epochs) else None
         if payload.get("dataset_id") != ds_id:
             return None
         if payload.get("kind") == "dataset_access":
@@ -638,9 +650,14 @@ def run_batch(
                     and summary_payload is not None
                     and summary_payload == previous.get("summary")
                 )
+                if reusable and ds_id == "wifi_swap":
+                    from wifi_swap_demo import validate_input_archives
+                    reusable = validate_input_archives(summary_payload, drive_dataset_root)
                 if reusable and has_view:
                     preview = _access_receipt(ds_results_dir, ds_id, previous.get("run_id"), candidate)
-                    reusable = preview is not None and preview == previous.get("dataset_access")
+                    preview_path = ds_results_dir / "runs" / previous["run_id"] / f"{ds_id}_dataset_access.json"
+                    reusable = (preview is not None and preview == previous.get("dataset_access")
+                                and previous.get("dataset_access_sha256") == _sha256(preview_path))
                 if reusable:
                     saved_nb = nbformat.read(executed, as_version=4)
                     reusable = (
@@ -657,7 +674,7 @@ def run_batch(
                         == _sha256(indexed_path(ds_results_dir, "paired_ae", previous["run_id"], "paired_summary.json"))
                     )
                 requires_archive = (not has_view or rfcrate_required or paired_required and ds_id != "xrf55")
-                if reusable and ds_id != "semantic_error_detection" and requires_archive:
+                if reusable and ds_id not in {"semantic_error_detection", "wifi_swap"} and requires_archive:
                     archive_path = dataset_archive(drive_dataset_root, ds_id, t4=run_mode == "free_t4_fast")
                     recorded_receipt = (
                         (previous.get("paired_input_archive") or summary_payload.get("extract_receipt"))
@@ -733,6 +750,7 @@ def run_batch(
 
         t0 = time.perf_counter()
         child_env["OCTOSENSE_RUN_ID"] = run_id
+        child_env["OCTOSENSE_WIFI_SWAP_DEMO"] = "1" if ds_id == "wifi_swap" else "0"
         local_output = Path("/content/outputs") / ds_id / run_id
         child_env["OCTOSENSE_LOCAL_OUTPUT_DIR"] = str(local_output)
         run_cache = Path("/content/datasets") / ds_id / run_id
@@ -764,7 +782,7 @@ def run_batch(
 
         client = NotebookClient(
             nb,
-            timeout=None if ds_id == "operanet" or paired_required else cell_timeout,
+            timeout=None if ds_id in {"operanet", "wifi_swap"} or paired_required else cell_timeout,
             kernel_name="python3",
             allow_errors=False,
             on_cell_execute=report_cell,
@@ -823,6 +841,9 @@ def run_batch(
             # Read just this run's record (or the legacy latest), never old contents.
             semantic_path = indexed_path(ds_results_dir, "runs", run_id, "semantic_error_audit.json")
             summary_files = [semantic_path] if semantic_path.is_file() else []
+        if ds_id == "wifi_swap":
+            report_path = indexed_path(ds_results_dir, "runs", run_id, "wifi_swap_summary.json")
+            summary_files = [report_path] if report_path.is_file() else []
         if has_view:
             report_path = (
                 ds_results_dir / "rfcrate_uwb2" / run_id / "summary.json" if rfcrate_required
@@ -891,6 +912,7 @@ def run_batch(
             entry["paired_summary_sha256"] = _sha256(indexed_path(ds_results_dir, "paired_ae", run_id, "paired_summary.json"))
         if preview is not None:
             entry["dataset_access"] = preview
+            entry["dataset_access_sha256"] = _sha256(ds_results_dir / "runs" / run_id / f"{ds_id}_dataset_access.json")
             if paired_required and ds_id != "xrf55":
                 archive = dataset_archive(drive_dataset_root, ds_id, t4=run_mode == "free_t4_fast")
                 if archive.is_file():
@@ -1006,6 +1028,7 @@ def main() -> int:
     parser.add_argument("--keep-extracted", action="store_true", default=False)
     parser.add_argument("--include-error-detection", action="store_true", default=False)
     parser.add_argument("--include-paired", action="store_true", default=False)
+    parser.add_argument("--include-wifi-swap", action="store_true", default=False)
     parser.add_argument("--batch-id", help=argparse.SUPPRESS)
     parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full", "dataset_access"))
     parser.add_argument(
@@ -1023,6 +1046,7 @@ def main() -> int:
         clean_extracted=not args.keep_extracted,
         include_error_detection=args.include_error_detection,
         include_paired=args.include_paired,
+        include_wifi_swap=args.include_wifi_swap,
         run_mode=args.run_mode,
         epochs=args.epochs,
         batch_id=args.batch_id,
