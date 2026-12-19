@@ -107,6 +107,20 @@ def _hupr_sample_describe_node(representation: str) -> dict[str, object]:
     }
 
 
+def population_cache_files(request: DatasetLoadRequest) -> tuple[Path, ...]:
+    """Invalidate annotation-based indexes when a label file is edited or replaced."""
+    if request.options.get("index_captures") is None:
+        return ()
+    if request.dataset_root is None and not os.environ.get("OCTOSENSE_DATASETS_ROOT"):
+        return ()
+    root = resolve_dataset_root(DATASET_ID, override=request.dataset_root)
+    return tuple(
+        parent / f"hrnet_annot_{name}.json"
+        for parent in (root / "annotations", root)
+        for name in ("train", "val", "test")
+    )
+
+
 def build_population(request: DatasetLoadRequest) -> DatasetView:
     """Build the whole unsplit HuPR DatasetView for the requested variant/representation/task."""
     card = get_dataset_card(DATASET_ID)
@@ -135,6 +149,12 @@ def build_population(request: DatasetLoadRequest) -> DatasetView:
         )
 
     raw_cache = request.options.get("cache_captures", 2)
+    index_captures = request.options.get("index_captures")
+    if index_captures is not None:
+        if representation != "radar_map":
+            raise ValueError("HuPR index_captures is only available for radar_map")
+        if request.dataset_root is None and not os.environ.get("OCTOSENSE_DATASETS_ROOT"):
+            raise ValueError("HuPR index_captures requires a local path with annotations")
     if representation == "radar_map":
         if isinstance(raw_cache, bool) or not isinstance(raw_cache, int) or raw_cache < 1:
             raise ValueError(
@@ -227,6 +247,7 @@ def build_population(request: DatasetLoadRequest) -> DatasetView:
             representation=representation,
             task=task,
             cache_captures=raw_cache,
+            index_captures=index_captures,
         )
     metadata_rows = dataset.metadata_rows()
     manifest = manifest_from_rows(metadata_rows, dataset_id=DATASET_ID, variant=variant)

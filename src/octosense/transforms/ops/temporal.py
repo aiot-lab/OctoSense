@@ -301,9 +301,9 @@ class CenterCropOrTailPad(BaseTransform):
 
 @lru_cache(maxsize=16)
 def _butterworth_coefficients(
-    order: int, cutoff_hz: float, sample_rate: float, btype: Literal["low", "high"]
+    order: int, cutoff: float, sample_rate: float, btype: Literal["low", "high"]
 ) -> tuple[np.ndarray, np.ndarray]:
-    return butter(order, cutoff_hz, btype, fs=sample_rate)
+    return butter(order, cutoff, btype, fs=sample_rate)
 
 
 @registered_operator(
@@ -313,16 +313,23 @@ def _butterworth_coefficients(
 class ButterworthFilter(BaseTransform):
     """Apply a zero-phase SciPy Butterworth filter along one named axis.
 
-    An omitted sample rate uses the input's effective sampling grid. An explicit
-    rate must agree with that grid and can also describe an input with no
-    sampling metadata. Existing invalid or unknown derived grids are rejected.
+    Specify exactly one cutoff. With ``cutoff_hz``, an omitted sample rate uses
+    the input's effective sampling grid. An explicit rate must agree with that
+    grid and can also describe an input with no sampling metadata. Existing
+    invalid or unknown derived grids are rejected in this mode.
+
+    With ``cutoff_cycles_per_sample`` in (0, 0.5), filter by sample order.
+    Consecutive samples are one index apart even across acquisition gaps.
+    This preserves the original timestamps and makes no claim about a cutoff
+    in Hz. Any timestamps must be chronological, finite and in seconds.
     """
 
     def __init__(
         self,
         *,
         axis_name: str = "time",
-        cutoff_hz: float,
+        cutoff_hz: float | None = None,
+        cutoff_cycles_per_sample: float | None = None,
         sample_rate: float | None = None,
         order: int = 6,
         btype: Literal["low", "high"] = "low",
@@ -335,16 +342,26 @@ class ButterworthFilter(BaseTransform):
             raise ValueError("ButterworthFilter order must be >= 1")
         if isinstance(passes, bool) or int(passes) < 1:
             raise ValueError("ButterworthFilter passes must be >= 1")
+        if (cutoff_hz is None) == (cutoff_cycles_per_sample is None):
+            raise ValueError("Specify exactly one of cutoff_hz or cutoff_cycles_per_sample")
+        if cutoff_cycles_per_sample is not None:
+            if sample_rate is not None:
+                raise ValueError("sample_rate cannot be used with cutoff_cycles_per_sample")
+            if not 0.0 < cutoff_cycles_per_sample < 0.5:
+                raise ValueError("ButterworthFilter cutoff_cycles_per_sample must lie in (0, 0.5)")
         resolved_rate = validate_sample_rate(sample_rate) if sample_rate is not None else None
         nyquist = resolved_rate / 2.0 if resolved_rate is not None else float("inf")
-        if not np.isfinite(cutoff_hz) or not (0.0 < float(cutoff_hz) < nyquist):
+        if cutoff_hz is not None and not 0.0 < float(cutoff_hz) < nyquist:
             raise ValueError(
                 f"ButterworthFilter cutoff_hz must lie in (0, {nyquist}), got {cutoff_hz}"
             )
         if btype not in {"low", "high"}:
             raise ValueError(f"ButterworthFilter btype must be 'low' or 'high', got {btype!r}")
         self.axis_name = str(axis_name)
-        self.cutoff_hz = float(cutoff_hz)
+        self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
+        self.cutoff_cycles_per_sample = (
+            float(cutoff_cycles_per_sample) if cutoff_cycles_per_sample is not None else None
+        )
         self.sample_rate = resolved_rate
         self.order = int(order)
         self.btype = btype
@@ -358,31 +375,66 @@ class ButterworthFilter(BaseTransform):
     def output_contract(self) -> AxisContract:
         return AxisContract(required_axes=[self.axis_name])
 
-    def forward(self, x: RadioTensor) -> RadioTensor:
-        axis_name = x.axis_schema.resolve_axis_name(self.axis_name)
-        axis_index = x.get_axis_index(axis_name)
+    def _physical_rate(self, x: RadioTensor, axis_name: str) -> float:
         if (
             self.sample_rate is not None
             and x.metadata.sample_rate is None
             and axis_name not in x.metadata.sampling
             and x.metadata.get_coord(axis_name) is None
         ):
-            sample_rate = self.sample_rate
-        else:
-            sample_rate = resolve_sampling(x, axis_name).require_rate_hz()
-            if self.sample_rate is not None and not np.isclose(
-                self.sample_rate, sample_rate, rtol=1e-5, atol=0
-            ):
-                raise MetadataError(
-                    f"ButterworthFilter sample_rate ({self.sample_rate} Hz) conflicts with "
-                    f"the effective sampling rate on '{axis_name}' ({sample_rate} Hz)"
-                )
-        if self.cutoff_hz >= sample_rate / 2.0:
-            raise ValueError(
-                f"ButterworthFilter cutoff_hz must lie in (0, {sample_rate / 2.0}), "
-                f"got {self.cutoff_hz}"
+            return self.sample_rate
+        sample_rate = resolve_sampling(x, axis_name).require_rate_hz()
+        if self.sample_rate is not None and not np.isclose(
+            self.sample_rate, sample_rate, rtol=1e-5, atol=0
+        ):
+            raise MetadataError(
+                f"ButterworthFilter sample_rate ({self.sample_rate} Hz) conflicts with "
+                f"the effective sampling rate on '{axis_name}' ({sample_rate} Hz)"
             )
-        b, a = _butterworth_coefficients(self.order, self.cutoff_hz, sample_rate, self.btype)
+        return sample_rate
+
+    @staticmethod
+    def _validate_sample_order(x: RadioTensor, axis_name: str, length: int) -> None:
+        state = x.metadata.sampling.get(axis_name)
+        if state is not None and state.domain != "time":
+            raise MetadataError(f"ButterworthFilter requires a time-domain axis, got '{axis_name}'")
+        coord = x.metadata.get_coord(axis_name)
+        if coord is None:
+            return
+        timestamps = np.asarray(coord.values, dtype=np.float64)
+        if (
+            coord.dims != (axis_name,)
+            or coord.unit != "s"
+            or timestamps.shape != (length,)
+            or length < 2
+            or not np.isfinite(timestamps).all()
+            or np.any(np.diff(timestamps) < 0)
+            or timestamps[-1] <= timestamps[0]
+        ):
+            raise MetadataError(
+                f"ButterworthFilter requires finite chronological timestamps in seconds "
+                f"on '{axis_name}'"
+            )
+
+    def forward(self, x: RadioTensor) -> RadioTensor:
+        axis_name = x.axis_schema.resolve_axis_name(self.axis_name)
+        axis_index = x.get_axis_index(axis_name)
+        if self.cutoff_hz is not None:
+            sample_rate = self._physical_rate(x, axis_name)
+            if self.cutoff_hz >= sample_rate / 2.0:
+                raise ValueError(
+                    f"ButterworthFilter cutoff_hz must lie in (0, {sample_rate / 2.0}), "
+                    f"got {self.cutoff_hz}"
+                )
+            b, a = _butterworth_coefficients(self.order, self.cutoff_hz, sample_rate, self.btype)
+            design = {"cutoff_hz": self.cutoff_hz, "sample_rate": sample_rate}
+        else:
+            self._validate_sample_order(x, axis_name, int(x.shape[axis_index]))
+            cutoff = self.cutoff_cycles_per_sample
+            assert cutoff is not None
+            # SciPy's fs uses the units of the cutoff, here one sample per index.
+            b, a = _butterworth_coefficients(self.order, cutoff, 1.0, self.btype)
+            design = {"cutoff_cycles_per_sample": cutoff}
         values = x.as_tensor()
         np_dtype = np.complex128 if values.is_complex() else np.float64
         filtered = np.asarray(values.detach().cpu().numpy(), dtype=np_dtype)
@@ -400,8 +452,7 @@ class ButterworthFilter(BaseTransform):
                     name="ButterworthFilter",
                     params={
                         "axis_name": self.axis_name,
-                        "cutoff_hz": self.cutoff_hz,
-                        "sample_rate": sample_rate,
+                        **design,
                         "order": self.order,
                         "btype": self.btype,
                         "passes": self.passes,

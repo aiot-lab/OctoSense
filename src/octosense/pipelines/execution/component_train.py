@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping, Sized
+from collections.abc import Callable, Iterator, Mapping, Sized
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -131,6 +131,63 @@ def _reject_empty_loader(loader: DataLoader[Any], split: str) -> None:
         raise ValueError(f"{split} loader yielded 0 batches")
 
 
+def _batch_total(loader: DataLoader[Any]) -> int | None:
+    try:
+        return len(loader)
+    except TypeError:
+        return None
+
+
+def _training_batches(
+    loader: DataLoader[Any], progress: Callable[..., None], epoch: int, epochs: int
+) -> Iterator[Any]:
+    total_batches = _batch_total(loader)
+    next_update_at = time.monotonic()
+    for batch_number, batch in enumerate(loader, start=1):
+        yield batch
+        now = time.monotonic()
+        if now >= next_update_at:
+            batch_count = f"{batch_number}/{total_batches}" if total_batches else str(batch_number)
+            progress(
+                "progress",
+                f"Training · epoch {epoch}/{epochs} · batch {batch_count}",
+                completed=epoch - 1,
+                total=epochs,
+                stage="training",
+                epoch=epoch,
+                batch=batch_number,
+                batch_total=total_batches,
+            )
+            next_update_at = now + 5
+
+
+def _evaluation_settings(
+    progress: Callable[..., None],
+    loaders: Mapping[str, DataLoader[Any]],
+    *,
+    testing: bool,
+    device: torch.device,
+    metric: str,
+    checkpoint: str,
+    epoch: int,
+) -> None:
+    split_settings = []
+    for name, loader in loaders.items():
+        samples = (
+            f" · {len(loader.dataset):,} split samples"
+            if isinstance(loader.dataset, Sized)
+            else ""
+        )
+        split_settings.append(f"{name} split{samples} · batch {loader.batch_size}")
+    label = "TEST" if testing else "EVAL"
+    progress(
+        "line",
+        f"{label} · {' / '.join(split_settings)} · "
+        f"{checkpoint} checkpoint, epoch {epoch} · {metric} · {device}",
+        stage="testing" if testing else "evaluation",
+    )
+
+
 def train(
     model: nn.Module,
     loaders: Mapping[str, DataLoader[Any]],
@@ -148,12 +205,15 @@ def train(
     early_stopping: Mapping[str, Any] | None = None,
     checkpoint: str = "final",
     output_dir: str | Path | None = None,
+    progress: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
     """Train a model and evaluate all splits supplied alongside the required train loader.
 
     The result contains flat split metrics, runtime timing and ordered split membership
     when the datasets expose sample IDs. The model holds the selected weights. Pass
     an empty or new output directory to persist the result and model state dictionary.
+    A progress callback, if supplied, receives an event kind, a label and optional
+    keyword details such as stage, completed work and total work.
     """
     if not isinstance(model, nn.Module):
         raise TypeError("pipelines.train requires an initialized torch.nn.Module")
@@ -213,14 +273,41 @@ def train(
     epoch_durations_sec: list[float] = []
     best_loss = float("inf")
     best_state: dict[str, Any] | None = None
+    best_epoch: int | None = None
     bad_epochs = 0
     metrics: dict[str, float | int] = {}
-    for _ in range(epochs):
+    if progress is not None:
+        progress(
+            "line",
+            f"TRAIN · {type(model).__name__} · {epochs} epochs · batch {train_loader.batch_size} · "
+            f"{type(opt).__name__} · base lr {lr:g} · seed {torch.initial_seed()} · {dev}",
+            stage="training",
+        )
+    test_loaders = {
+        name: loader for name, loader in loaders.items()
+        if name == "test" or name.startswith("test_") or name.endswith("_test")
+    }
+
+    for epoch in range(1, epochs + 1):
+        if progress is not None:
+            progress(
+                "phase",
+                f"Training · epoch {epoch}/{epochs}",
+                completed=epoch - 1,
+                total=epochs,
+                stage="training",
+                epoch=epoch,
+            )
         _synchronize(dev)
         epoch_start = time.perf_counter()
         model.train()
         optimizer_steps = 0
-        for inputs, targets in train_loader:
+        batches = (
+            train_loader
+            if progress is None
+            else _training_batches(train_loader, progress, epoch, epochs)
+        )
+        for inputs, targets in batches:
             batch_start = None
             if first_batch_sec is None:
                 _synchronize(dev)
@@ -242,6 +329,22 @@ def train(
             raise ValueError("Training split has no observations for optimizer updates")
 
         if val_loader is not None:
+            if (
+                progress is not None
+                and not test_loaders
+                and checkpoint == "final"
+                and epoch == epochs
+            ):
+                progress("phase", "Evaluating validation split", stage="evaluation")
+                _evaluation_settings(
+                    progress,
+                    {"val": val_loader},
+                    testing=False,
+                    device=dev,
+                    metric=objective.metric_name or "loss",
+                    checkpoint=checkpoint,
+                    epoch=epoch,
+                )
             metrics = objective.evaluate(model, val_loader, "val", dev)
             if track_best:
                 val_loss = metrics.get("val_loss")
@@ -254,6 +357,7 @@ def train(
                     bad_epochs = 0
                     if checkpoint == "best":
                         best_state = _snapshot_state(model)
+                        best_epoch = epoch
                 else:
                     bad_epochs += 1
 
@@ -261,20 +365,80 @@ def train(
             sched.step()
         _synchronize(dev)
         epoch_durations_sec.append(time.perf_counter() - epoch_start)
+        if progress is not None:
+            progress(
+                "progress",
+                f"Training · epoch {epoch}/{epochs} complete",
+                completed=epoch,
+                total=epochs,
+                stage="training",
+                epoch=epoch,
+            )
         if patience is not None and bad_epochs >= patience:
             break
 
+    actual_epochs = len(epoch_durations_sec)
+    termination_reason = "early_stopping" if actual_epochs < epochs else "epoch_budget"
     if best_state is not None:
         model.load_state_dict(best_state)
+    if progress is not None and termination_reason == "early_stopping":
+        progress(
+            "line",
+            f"Stopped after {actual_epochs}/{epochs} epochs · early stopping",
+            stage="training",
+        )
+    test_splits_completed = 0
+    selected_epoch = best_epoch if best_epoch is not None else actual_epochs
     for name, loader in loaders.items():
-        if name != "train" and (name != "val" or best_state is not None):
-            metrics.update(objective.evaluate(model, loader, name, dev))
+        if name == "train" or (name == "val" and best_state is None):
+            continue
+        testing = name in test_loaders
+        if progress is not None and testing:
+            if test_splits_completed == 0:
+                _evaluation_settings(
+                    progress,
+                    test_loaders,
+                    testing=True,
+                    device=dev,
+                    metric=objective.metric_name or "loss",
+                    checkpoint=checkpoint,
+                    epoch=selected_epoch,
+                )
+            progress(
+                "phase",
+                f"Testing · {name}",
+                completed=test_splits_completed,
+                total=len(test_loaders),
+                stage="testing",
+            )
+        elif progress is not None and name == "val" and not test_loaders:
+            progress("phase", "Evaluating validation split", stage="evaluation")
+            _evaluation_settings(
+                progress,
+                {"val": loader},
+                testing=False,
+                device=dev,
+                metric=objective.metric_name or "loss",
+                checkpoint=checkpoint,
+                epoch=selected_epoch,
+            )
+        metrics.update(objective.evaluate(model, loader, name, dev))
+        if progress is not None and testing:
+            test_splits_completed += 1
+            progress(
+                "progress",
+                f"Test complete · {name}",
+                completed=test_splits_completed,
+                total=len(test_loaders),
+                stage="testing",
+            )
 
     result = {
         "metrics": metrics,
         "timing": {
             "first_batch_sec": first_batch_sec,
             "epoch_durations_sec": epoch_durations_sec,
+            "termination_reason": termination_reason,
             "peak_memory_mb": (
                 torch.cuda.max_memory_allocated(dev) / (1024**2) if dev.type == "cuda" else None
             ),
