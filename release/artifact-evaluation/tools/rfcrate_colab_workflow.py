@@ -130,6 +130,10 @@ def _train(state, lane, export=None):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     env.pop("PYTHONHOME", None)
     env.pop("PYTHONPATH", None)
+    if state["requested_epochs"] is None:
+        # The author's complex QR initialization depends on MKL's thread count.
+        # Match the recorded run in the trainer only. Let idle threads sleep on small VMs.
+        env.update(MKL_NUM_THREADS="48", OMP_WAIT_POLICY="PASSIVE", GOMP_SPINCOUNT="0")
     arm = "With OctoSense" if lane == "octosense" else "Without OctoSense"
     emit("phase", f"OPERAnet · {arm} · preparing RF-CRATE training")
     local_log = output.with_name(output.name + ".log")
@@ -190,7 +194,7 @@ def without_octosense(state):
 
 
 def summarize(state):
-    """Compare the two recordings and save their evidence in personal Drive."""
+    """Compare the two recordings and save the comparison in the results directory."""
     results = state["results"]
     emit("phase", "Saving the OPERAnet UWB2 comparison")
     arms = {}

@@ -397,6 +397,7 @@ def run_training(official_root, data_root, output, export_root=None, requested_e
     datasets.mkdir()
     (datasets / "OPERAnet").symlink_to(data, target_is_directory=True)
 
+    cpu_threads = torch.get_num_threads()
     _write_json(
         output / "run_identity.json",
         {
@@ -406,6 +407,7 @@ def run_training(official_root, data_root, output, export_root=None, requested_e
             "lane": "octosense" if export_root is not None else "official",
             "torch": str(torch.__version__),
             "cuda": torch.version.cuda,
+            "torch_cpu_threads": cpu_threads,
             **budgets,
             "determinism": {
                 "cublas_workspace_config": os.environ["CUBLAS_WORKSPACE_CONFIG"],
@@ -420,7 +422,7 @@ def run_training(official_root, data_root, output, export_root=None, requested_e
     completed, parity = _run_author_main(official, export_root, show_progress=show_progress)
     if completed["config"]["num_epochs"] != epochs:
         raise RuntimeError("The RF-CRATE trainer changed the requested epoch budget")
-    metrics = dict(_completed_metrics(completed, output), **budgets)
+    metrics = dict(_completed_metrics(completed, output), torch_cpu_threads=cpu_threads, **budgets)
     if parity is not None:
         metrics["dataset_metadata"] = completed["dataset_metadata"]
         _write_json(output / "input_parity.json", {"status": "passed", **parity})

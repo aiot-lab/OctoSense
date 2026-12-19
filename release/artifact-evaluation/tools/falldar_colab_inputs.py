@@ -34,7 +34,7 @@ def resolve_falldar_root(base_dir: Path, root_marker: str = "dat") -> Path:
         found = ", ".join(str(path) for path in candidates) or "none"
         raise FileNotFoundError(
             f"Expected one FallDar raw recording root under {base_dir}; found {found}. "
-            "Provide the authorized raw archive with dat/<date>/*.dat or "
+            "Provide the raw archive with dat/<date>/*.dat or "
             "raw_data/<date>/*.dat. Prepared arrays do not contain these recordings."
         )
     root = candidates[0]

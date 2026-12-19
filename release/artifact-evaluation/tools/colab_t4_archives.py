@@ -1,4 +1,4 @@
-"""Choose the input archive for a Colab run without changing the experiment split."""
+"""Resolve optional compact archives for the standalone free_t4_fast preset."""
 
 from pathlib import Path
 

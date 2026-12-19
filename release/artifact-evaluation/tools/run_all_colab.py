@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Run the dataset notebooks and OPERAnet UWB2 reproduction in one Colab session.
+"""Run the dataset notebooks in isolated kernels on Colab or Linux.
 
-Designed to run inside ONE Drive-mounted Colab Free T4 runtime (Standard RAM,
-High-RAM OFF) so the user only authorizes Google Drive once. Each notebook runs
-in a fresh isolated Python kernel via ``nbclient`` (freeing GPU VRAM and CPU RAM
-between datasets), cleans ``/content/datasets/<dataset_id>`` immediately after
-completion, and writes executed notebooks + ``batch_run_status.json`` to Drive.
+Run_All uses this runner in Cell 2. Its Table 2 training runs separately
+in Cell 3 via table2_training.py. Colab uses the mounted Drive and /content.
+The Linux launcher supplies its archive directory and a private
+OCTOSENSE_WORK_ROOT for local extraction.
 """
 
 from __future__ import annotations
@@ -285,15 +284,20 @@ def run_batch(
     epochs: int | None = None,
     batch_id: str | None = None,
 ) -> dict[str, Any]:
-    if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full", "dataset_access"):
+    if run_mode not in (None, "free_t4_fast", "free_t4_full", "paper_full", "dataset_access", "no_training"):
         raise ValueError(f"Unknown notebook run mode: {run_mode}")
-    access_only = run_mode == "dataset_access"
-    if access_only:
+    access_only = run_mode in {"dataset_access", "no_training"}
+    if run_mode == "no_training":
+        if include_paired or include_wifi_swap or epochs is not None or selected_datasets:
+            raise ValueError("Evaluation without training checks all datasets and accepts no training options.")
+        include_error_detection = True
+        skip_completed = False
+    elif run_mode == "dataset_access":
         include_paired = include_error_detection = include_wifi_swap = False
     if epochs is not None and (type(epochs) is not int or epochs <= 0):
         raise ValueError("Epochs must be a positive integer.")
     if run_mode == "paper_full" and epochs is not None:
-        raise ValueError("Paper protocol mode uses each experiment's recorded epochs.")
+        raise ValueError("The paper_full runner mode does not accept an epoch override.")
     batch_id = batch_id or uuid4().hex
     if len(batch_id) != 32 or any(c not in _HEX64_CHARS for c in batch_id):
         raise ValueError("Batch ID must be a lowercase UUID hex string.")
@@ -364,25 +368,35 @@ def run_batch(
         raise ValueError(f"No notebooks matched --datasets={selected_datasets!r}")
 
     print(f"Run plan: {' → '.join(ds_id for _, ds_id in queue)}", flush=True)
-    print(
-        f"Epochs: {epochs if epochs is not None else 'per-experiment settings'} | "
-        f"Table 2: {'enabled' if include_paired else 'disabled'} | Results: {results_dir}",
-        flush=True,
-    )
-    if run_mode is not None and Path("/content/drive/MyDrive").is_dir():
-        archives = Path(
-            os.environ.get("OCTOSENSE_DRIVE_DATASET_ROOT")
-            or "/content/drive/MyDrive/OctoSense/datasets"
+    if access_only:
+        print(f"No model training | Results: {results_dir}", flush=True)
+    else:
+        print(
+            f"Epochs: {epochs if epochs is not None else 'per-experiment settings'} | "
+            f"Paired training inside dataset notebooks: {'enabled' if include_paired else 'disabled'} | "
+            f"Results: {results_dir}",
+            flush=True,
         )
+    local_root = os.environ.get("OCTOSENSE_WORK_ROOT")
+    work_root = Path(local_root or "/content").expanduser().resolve()
+    if local_root:
+        work_root.mkdir(parents=True, exist_ok=True)
+    drive_dataset_root = Path(
+        os.environ.get("OCTOSENSE_DRIVE_DATASET_ROOT", "").strip()
+        or "/content/drive/MyDrive/OctoSense/datasets"
+    )
+    if local_root:
+        drive_dataset_root = drive_dataset_root.expanduser().resolve()
+    if run_mode is not None and (local_root or Path("/content/drive/MyDrive").is_dir()):
         missing = [
             ds_id for _, ds_id in queue
             if not access_only and (ds_id == "operanet" or
                 (include_paired and ds_id in PAIRED_DATASETS - {"xrf55"}))
-            and not dataset_archive(archives, ds_id, t4=run_mode == "free_t4_fast").is_file()
+            and not dataset_archive(drive_dataset_root, ds_id, t4=run_mode == "free_t4_fast").is_file()
         ]
         if missing:
-            print(f"Unreadable or missing archives in {archives}: {', '.join(missing)}. "
-                  "Check the shared OctoSense shortcut and Drive access.", flush=True)
+            print(f"Unreadable or missing archives in {drive_dataset_root}: {', '.join(missing)}.",
+                  flush=True)
 
     if include_paired and shutil.which("nvidia-smi") and any(ds in PAIRED_DATASETS for _, ds in queue):
         from paired_cuda_budget import print_run_plan
@@ -411,7 +425,7 @@ def run_batch(
         OCTOSENSE_BATCH_PAIRED="1" if include_paired else "0",
         OCTOSENSE_T4_PROFILE="1" if run_mode == "free_t4_fast" else "0",
         OCTOSENSE_BATCH_CLEAN_EXTRACTED="1" if clean_extracted else "0",
-        OCTOSENSE_COLAB_RUN_MODE="free_t4_fast" if access_only else run_mode or "",
+        OCTOSENSE_COLAB_RUN_MODE="free_t4_fast" if run_mode == "dataset_access" else run_mode or "",
         OCTOSENSE_RUN_MAIN_TRAINING="0",
         OCTOSENSE_WIFI_REUSE="1" if skip_completed else "0",
         OCTOSENSE_RUN_RFCRATE="0" if access_only else "1",
@@ -421,10 +435,9 @@ def run_batch(
     child_env.setdefault("PYDEVD_DISABLE_FILE_VALIDATION", "1")
     child_env.pop("PYTHONPATH", None)
     child_env.pop(EVENT_STREAM, None)
-    drive_dataset_root = Path(
-        child_env.get("OCTOSENSE_DRIVE_DATASET_ROOT", "").strip()
-        or "/content/drive/MyDrive/OctoSense/datasets"
-    )
+    if local_root:
+        child_env["OCTOSENSE_WORK_ROOT"] = str(work_root)
+        child_env["OCTOSENSE_DRIVE_DATASET_ROOT"] = str(drive_dataset_root)
 
     started_at = datetime.now(UTC).isoformat()
     runs_by_id: dict[str, dict[str, Any]] = dict(previous_runs)
@@ -710,7 +723,7 @@ def run_batch(
             _progress(pos, len(queue), f"{nb_name} — skipped, matching completed run")
             continue
 
-        if not nb_path.is_file() or (access_only and not has_view):
+        if not nb_path.is_file() or (access_only and not has_view and ds_id != "semantic_error_detection"):
             missing = not nb_path.is_file()
             message = f"Notebook not found: {nb_path}" if missing else "Notebook has no DatasetView preview cell."
             entry = {
@@ -751,9 +764,9 @@ def run_batch(
         t0 = time.perf_counter()
         child_env["OCTOSENSE_RUN_ID"] = run_id
         child_env["OCTOSENSE_WIFI_SWAP_DEMO"] = "1" if ds_id == "wifi_swap" else "0"
-        local_output = Path("/content/outputs") / ds_id / run_id
+        local_output = work_root / "outputs" / ds_id / run_id
         child_env["OCTOSENSE_LOCAL_OUTPUT_DIR"] = str(local_output)
-        run_cache = Path("/content/datasets") / ds_id / run_id
+        run_cache = work_root / "datasets" / ds_id / run_id
         if has_view and paired_required and clean_extracted:
             child_env["OCTOSENSE_LOCAL_DATASET_BASE"] = str(run_cache)
         else:
@@ -805,7 +818,7 @@ def run_batch(
 
                 with follow_events(events, update_progress, heartbeat):
                     client.execute(
-                        cwd="/content" if Path("/content").is_dir() else str(results_dir), env=env
+                        cwd=str(work_root if work_root.is_dir() else results_dir), env=env
                     )
         except Exception as exc:
             fatal_exc = f"{type(exc).__name__}: {exc}"
@@ -930,7 +943,7 @@ def run_batch(
 
         local_output = Path((summary_payload or {}).get("local_output_dir") or local_output)
         if not has_view and not local_output.exists():
-            local_output = Path("/content/outputs") / ds_id
+            local_output = work_root / "outputs" / ds_id
         diagnostics_saved = True
         if status == "failed":
             diagnostics = ds_results_dir / "diagnostics" / run_id
@@ -950,9 +963,9 @@ def run_batch(
                 flush=True,
             )
         if status == "passed":
-            print(f"  Saved to Drive: {entry['summary_file']}", flush=True)
+            print(f"  Saved: {entry['summary_file']}", flush=True)
         elif status == "blocked":
-            print(f"  Table 1 saved to Drive: {entry['summary_file']}", flush=True)
+            print(f"  Table 1 saved: {entry['summary_file']}", flush=True)
             print(f"  Table 2 blocked: {paired_payload['reason']}", flush=True)
         elif diagnostics_saved:
             print(f"  Diagnostics: {entry['diagnostics']}", flush=True)
@@ -972,7 +985,7 @@ def run_batch(
                 elif has_view and paired_required:
                     cleanup_dirs.append(run_cache)
                 elif not has_view and ds_id != "semantic_error_detection":
-                    cleanup_dirs.append(Path("/content/datasets") / ds_id)
+                    cleanup_dirs.append(work_root / "datasets" / ds_id)
             if diagnostics_saved:
                 cleanup_dirs.append(local_output)
             for local_dir in cleanup_dirs:
@@ -986,7 +999,7 @@ def run_batch(
                     elif local_dir.exists():
                         print(f"  Kept existing directory: {local_dir}", flush=True)
 
-        filesystem = "/content" if Path("/content").exists() else "."
+        filesystem = work_root if work_root.is_dir() else results_dir
         entry["free_disk_gb_after"] = round(shutil.disk_usage(filesystem).free / 1024.0**3, 1)
         _write_status(status_path, _build_status_payload(current=None))
         atomic_json(ds_results_dir / "runs" / run_id / "batch_entry.json", entry)
@@ -1030,7 +1043,7 @@ def main() -> int:
     parser.add_argument("--include-paired", action="store_true", default=False)
     parser.add_argument("--include-wifi-swap", action="store_true", default=False)
     parser.add_argument("--batch-id", help=argparse.SUPPRESS)
-    parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full", "dataset_access"))
+    parser.add_argument("--run-mode", choices=("free_t4_fast", "free_t4_full", "paper_full", "dataset_access", "no_training"))
     parser.add_argument(
         "--epochs", type=int, help="Positive epoch budget applied to all selected training runs"
     )

@@ -1,4 +1,4 @@
-"""Install the recorded RF-CRATE reference environment in an isolated Colab venv."""
+"""Install the recorded RF-CRATE environment in an isolated venv on Linux or Colab."""
 
 import os
 import platform
@@ -163,7 +163,7 @@ def _ensure_venv(uv, root, version, env):
 def ensure_reference_python(work_dir, official_root, *, log_path=None):
     """Return the reference Python, installing or repairing its dependencies."""
     if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise RuntimeError("The reference environment requires a Linux x86_64 Colab runtime.")
+        raise RuntimeError("The reference environment requires a Linux x86_64 runtime.")
     work_dir = Path(work_dir).expanduser().resolve()
     env = _python_env(work_dir, log_path)
     uv = _ensure_uv(work_dir, env)

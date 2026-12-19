@@ -1,5 +1,6 @@
-"""Metadata-only, deterministic paired subsets for the optional Colab T4 profile.
+"""Deterministic subsets for the free_t4_fast preset in individual dataset notebooks.
 
+Both evaluation notebooks use full splits, including on a T4.
 Selection never decodes signals or shares preprocessed tensors between arms.
 """
 from __future__ import annotations
@@ -149,16 +150,25 @@ def hupr_capture_ids(file_indexes, *, active=None):
 
 
 def hupr_frame_indices(sample_ids, captures, split, file_indexes, seed=41):
-    """Choose frames before decoding, balanced across the selected captures."""
+    """Select a single split or a combined annotation index using the same ID policy."""
+    if len(sample_ids) != len(captures) or len(set(sample_ids)) != len(sample_ids):
+        raise ValueError("HuPR requires a unique sample ID and a capture for every frame")
     if not enabled():
         return list(range(len(sample_ids)))
-    allowed = set(hupr_capture_ids(file_indexes)[split])
-    eligible = [i for i, capture in enumerate(captures) if capture in allowed]
-    local = select_indices([sample_ids[i] for i in eligible],
-                           [captures[i] for i in eligible], t4_split_caps("hupr")[split], seed)
-    selected = [eligible[i] for i in local]
-    print(f"T4 subset · hupr/{split} · {len(selected)}/{len(sample_ids)} frames · {len(allowed)} captures", flush=True)
-    return selected
+    cohorts = hupr_capture_ids(file_indexes)
+    selected = []
+    for name in (file_indexes if split is None else [split]):
+        allowed = set(cohorts[name])
+        eligible = [i for i, capture in enumerate(captures) if capture in allowed]
+        missing = allowed - {captures[i] for i in eligible}
+        if missing:
+            raise ValueError(f"HuPR {name} is missing annotations for captures {sorted(missing)}")
+        local = select_indices([sample_ids[i] for i in eligible],
+                               [captures[i] for i in eligible], t4_split_caps("hupr")[name], seed)
+        selected.extend(eligible[i] for i in local)
+        print(f"T4 subset · hupr/{name} · {len(local)}/{len(eligible)} frames in "
+              f"{len(allowed)} selected captures", flush=True)
+    return sorted(selected)
 
 
 def reference_source_files(splits, root, dataset):

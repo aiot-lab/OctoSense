@@ -143,7 +143,7 @@ uv run --locked octosense export-spec --spec path/to/spec.yaml
 The artifact suite includes dataset notebooks, semantic checks, paired runs
 with and without OctoSense, and the RF-CRATE reproduction on OPERAnet UWB2.
 
-- [Run the Colab suite](release/artifact-evaluation/colab/00_run_all_free_t4.ipynb) to run the dataset and paper experiments.
+- [Run the Colab suite](release/artifact-evaluation/colab/Run_All.ipynb) to run the dataset and paper experiments.
 - [Switch datasets and models](release/artifact-evaluation/colab/00_wifi_dataset_model_swap.ipynb) to try the Wi-Fi workflow.
 - [Run the semantic checks](release/artifact-evaluation/colab/00_semantic_error_detection.ipynb) to see which input errors OctoSense catches before training.
 - [Inspect the paired implementations](release/artifact-evaluation/pairs/) and the [comparison runner](release/artifact-evaluation/compare_pairs.py) for the with-and-without-OctoSense experiments.

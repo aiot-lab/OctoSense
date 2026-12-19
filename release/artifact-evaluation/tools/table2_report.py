@@ -1,4 +1,6 @@
-"""Render current-batch Table 2 evidence without training or scanning old reports."""
+"""Render optional per-dataset comparisons from the current batch or standalone run.
+
+The two evaluation notebooks display the full Table 2 via table2_training.py."""
 
 import hashlib
 import html
@@ -50,6 +52,14 @@ def render_table2_report(
     feature_notebooks = {"semantic_error_detection", "wifi_swap"}
     if selected - feature_notebooks != expected - feature_notebooks:
         raise ValueError("Batch selected datasets differ from this notebook")
+    if not paired and run_config.get("run_mode") in {"paper_full", "no_training"}:
+        if snapshot != status_path.read_bytes():
+            raise RuntimeError("Batch status advanced while reading; rerun this summary cell")
+        if run_config["run_mode"] == "no_training":
+            if selected != (set(aliases.values()) - {"wifi_swap"}):
+                raise ValueError("Expected all ten dataset views and the semantic checks.")
+            return "", {}
+        return "", {}
     runs = {item["dataset_id"]: item for item in status["runs"]}
     protocols = {key: harness.load_protocol(key)[0] for key in harness.list_protocol_keys()}
     paper_order = (
@@ -408,15 +418,17 @@ def _render_table2_html(
         "<tr><th rowspan='2'>Dataset</th><th rowspan='2'>Task</th>"
         "<th rowspan='2'>Model</th><th rowspan='2'>Status</th>"
     )
-    for label in (
+    groups = (
         "First batch (s)",
         "Mean epoch (s)",
         "Peak allocated CUDA (GiB)",
         "LLOC (published Table 2)",
-    ):
+        "LLOC (current source)",
+    )
+    for label in groups:
         heading += f"<th colspan='3'>{label}</th>"
     heading += "<th rowspan='2'>Metric / split</th><th colspan='3'>Task result</th>"
-    heading += "</tr><tr>" + "<th>w/o</th><th>w/</th><th>Δ</th>" * 5 + "</tr>"
+    heading += "</tr><tr>" + "<th>w/o</th><th>w/</th><th>Δ</th>" * (len(groups) + 1) + "</tr>"
     body, detail_rows = [], []
     datasets = {
         "widar3": ("Widar3.0", "Gesture"),
@@ -437,7 +449,7 @@ def _render_table2_html(
                 "with_octosense": published_lloc["lloc_w"],
                 "source": "Table 2",
             },
-            "current_source": item["lloc"],
+            "current_source": item.get("lloc"),
         }
         dataset, task = datasets[protocol["dataset"]]
         cells = "".join(
@@ -448,6 +460,9 @@ def _render_table2_html(
         cells += group(
             published_lloc["lloc_wo"], published_lloc["lloc_w"], integer=True
         )
+        current = row["lloc"]["current_source"] or {}
+        counts = current if current.get("status") == "measured" else {}
+        cells += group(counts.get("repro_wo"), counts.get("repro_w"), integer=True)
         metric = protocol["primary_metric"]
         scale = 100 if metric == "accuracy" else 1
         values = [p.get("primary_metric_value") for p in (left, right)]
@@ -515,10 +530,22 @@ def _render_table2_html(
         "<th>Samples</th><th>Evaluation count</th><th>Qualification</th></tr>"
         + "".join(detail_rows) + "</table></details>"
     )
+    if any(key.startswith("hupr_") for key in protocols):
+        output += (
+            "<p><strong>HuPR inputs and timing.</strong> The standalone HuPR notebook uses precomputed radar maps. "
+            "Both arms prepare their inputs before epoch timing. The original Table 2 runs "
+            "generated maps from raw ADC during loading. Run <code>Run_All.ipynb</code> "
+            "or <code>Table_2_and_Figure_9.ipynb</code> on Linux "
+            "for that timing comparison.</p>"
+        )
     output += (
-        "<p>LLOC reproduces the published Table 2 workflow counts. "
-        "Timing, memory, and task results come from the verified runs above. "
-        "Accuracy differences use percentage points; MPJPE uses protocol coordinate units. "
+        "<p>Current LLOC counts the training scripts in <code>pairs/</code>, including the "
+        "HuPR baseline preparation file. Published LLOC comes from camera-ready Table 2. "
+        "See the <a href='https://github.com/aiot-lab/OctoSense/blob/sensys27-ae-v1/"
+        "release/artifact-evaluation/colab/README.md#hupr-and-lloc'>counting command and "
+        "changes to the training scripts</a>.</p>"
+        "<p>Timing, memory, and task results come from verified arm receipts. "
+        "Accuracy differences use percentage points. MPJPE uses protocol coordinate units. "
         "Missing measurements are shown as —.</p>"
     )
     output += "</section>"

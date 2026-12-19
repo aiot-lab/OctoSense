@@ -5,12 +5,45 @@ from __future__ import annotations
 import hashlib
 import importlib
 import importlib.metadata
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
+
+RELEASE_TAG = "sensys27-ae-v1"
+
+
+def check_notebook_settings() -> None:
+    """Do not silently expand a request made with the old subset controls."""
+    removed = (
+        "OCTOSENSE_BATCH_DATASETS",
+        "OCTOSENSE_ORIGINAL_PAIR",
+        "OCTOSENSE_ORIGINAL_EPOCHS",
+        "OCTOSENSE_ORIGINAL_WORKERS",
+        "OCTOSENSE_ORIGINAL_BATCH_SIZE",
+    )
+    stale = [key for key in removed if os.environ.get(key, "").strip()]
+    if os.environ.get("OCTOSENSE_T4_PROFILE") == "1":
+        stale.append("OCTOSENSE_T4_PROFILE")
+    if stale:
+        raise ValueError(
+            "These notebooks use fixed dataset and training settings. Unset "
+            + ", ".join(stale)
+            + " and rerun Cell 1."
+        )
+
+
+def notebook_paths(home: Path, *, colab: bool) -> tuple[Path, Path]:
+    """Both notebook entry points use the same archives and extracted inputs."""
+    archives = home / ("OctoSense/datasets" if colab else "octosense-archives")
+    data = home / "octosense-inputs"
+    return (
+        Path(os.getenv("OCTOSENSE_DRIVE_DATASET_ROOT") or archives).expanduser().resolve(),
+        Path(os.getenv("OCTOSENSE_ORIGINAL_DATASET_ROOT") or data).expanduser().resolve(),
+    )
 
 
 def archive_receipt_payload(
@@ -57,7 +90,9 @@ def identify_candidate(root: Path) -> tuple[str, Path | None]:
     wheel = wheels[0] if wheels else None
     paths = [
         *colab.glob("*.ipynb"),
+        colab / "README.md",
         *(ae / "pairs").rglob("*"),
+        *(ae / "reference").rglob("*"),
         *tools.rglob("*"),
     ]
     compare_pairs = ae / "compare_pairs.py"
@@ -84,6 +119,19 @@ def identify_candidate(root: Path) -> tuple[str, Path | None]:
         with path.open("rb") as stream:
             identity.update(hashlib.file_digest(stream, "sha256").digest())
     candidate = identity.hexdigest()
+    # The lock itself is outside the digest. Development trees may omit it.
+    lock = ae / "RELEASE.json"
+    if lock.exists():
+        release = json.loads(lock.read_text(encoding="utf-8"))
+        if (
+            not isinstance(release, dict)
+            or release.get("tag") != RELEASE_TAG
+            or release.get("candidate_sha256") != candidate
+        ):
+            raise ValueError(
+                f"OctoSense runtime or reference files do not match {lock}. "
+                f"Computed SHA-256 {candidate}. Use a clean evaluation checkout."
+            )
     expected = os.environ.get("OCTOSENSE_CANDIDATE_SHA256")
     if expected and expected != candidate:
         raise ValueError(
@@ -170,5 +218,11 @@ def activate_candidate(
             f"OctoSense loaded from {actual_module}, expected {expected_module}. "
             "Restart the kernel."
         )
+    import torch
+
     print(f"[OctoSense] sha256={candidate} module={actual_module}")
+    print(
+        f"[Runtime] Python {sys.version.split()[0]} · PyTorch {torch.__version__} · "
+        f"PyTorch CUDA build {torch.version.cuda or 'none'}"
+    )
     return candidate, actual_module

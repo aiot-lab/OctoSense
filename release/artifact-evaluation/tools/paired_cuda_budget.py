@@ -1,4 +1,6 @@
-"""Estimate a common batch for the two Table 2 routes from available CUDA memory."""
+"""Estimate a shared batch size for comparisons in individual dataset notebooks.
+
+Run_All and Table_2_and_Figure_9 use the RFNet rule in table2_training.py."""
 
 import json
 import math

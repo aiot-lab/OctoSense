@@ -1,70 +1,165 @@
-# OctoSense notebooks
+# OctoSense artifact evaluation
 
-Open the notebooks in Google Colab. Use a CPU for DatasetView previews and semantic checks, or a T4 GPU for training. Add the shared `OctoSense` folder to **My Drive** as a shortcut named `OctoSense`, and allow Drive access when prompted.
+**December 19 update.** We renamed `00_run_all_free_t4.ipynb` to [`Run_All.ipynb`](./Run_All.ipynb) and added support for local Linux Jupyter alongside Colab. Both entry points are now in `release/artifact-evaluation/colab/` and use [`sensys27-ae-v1`](https://github.com/aiot-lab/OctoSense/tree/sensys27-ae-v1).
 
-Setup clones the [public OctoSense repository](https://github.com/aiot-lab/OctoSense) and installs the framework and its dependencies. The batch runner opens child notebooks from that same checkout, and the paired experiments use its protocol files and reference code. A Colab session needs network access, space to extract data under `/content`, and write access to `MyDrive/OctoSense-results`. Dataset extraction uses `tar` and `zstd`. The batch runner uses `nbclient`, `nbformat`, and `ipykernel`.
+**Run All** includes Table 2 and Fig. 9 by default. For just these two results, use [`Table_2_and_Figure_9.ipynb`](./Table_2_and_Figure_9.ipynb). Both notebooks train and count the same [26 current scripts](#hupr-and-lloc) and plot Fig. 9 from that training run.
 
-## Start here
+## Download the data once
 
-| Goal | Notebook and action | Paper |
+Use the complete snapshot of **11 full archives (324.24 GB)**. Follow **Artifact Appendix → Description → How to access → OctoSense on Google Drive**. Use all `.tar.zst` files in `datasets/` except the compact `*_t4_default_*` files.
+
+- **Colab** — Add the shared folder to My Drive as a shortcut named `OctoSense`. The notebooks read `MyDrive/OctoSense/datasets/` and store extracted inputs under `MyDrive/octosense-inputs/`. HuPR training uses the precomputed radar maps in the snapshot.
+- **Linux** — Download the 11 files together to `~/octosense-archives/` and keep their names. The notebooks use `~/octosense-inputs/` for extracted data. On first setup for HuPR training, the notebooks fetch the [original ADC captures and annotations](https://huggingface.co/datasets/nirajpkini/HuPR/tree/9524c3b09040f8bd9f307cef9aeb999075be7109) unless the extracted ADC dataset is already present. Allow about 194 GB of additional downloads and 230 GB of extra disk space for HuPR on first use.
+
+Please delete your local and Drive copies of the evaluation data promptly after the review, including extracted and cached files.
+
+## Choose one notebook
+
+| Where you run | Run All (default) | Only Table 2 and Fig. 9 |
 | --- | --- | --- |
-| Run the dataset suite | Open [00_run_all_free_t4.ipynb](./00_run_all_free_t4.ipynb), choose the run scope and training budget, then choose **Runtime → Run all**. The default previews all ten datasets and runs the selected training experiments for three epochs. Choose **All samples** for full splits or **Paper protocol** for recorded epoch counts. | Section 4, Table 1; Section 5 |
-| Switch datasets and models | In [00_wifi_dataset_model_swap.ipynb](./00_wifi_dataset_model_swap.ipynb), run Cell 1, select a dataset and model in Cell 2, then run Cells 2–5. Repeat Cells 2–5 after changing the selection. Full suite also runs a three-configuration example and shows its measured results in the batch report. | Section 3.3 |
-| Inspect semantic checks | Run [00_semantic_error_detection.ipynb](./00_semantic_error_detection.ipynb) with its default mode and view the report in Cell 5. | Section 5, Fig. 10 |
-| Run paired experiments | **Run Table 2 paired benchmarks** is enabled by default in batch and standalone runs. In a standalone dataset notebook with a comparison, run Cells 1–2, then run Cell 7. With OctoSense runs first, followed by Without OctoSense. | Section 5, Table 2 |
-| Reproduce RF-CRATE | Run [07_operanet.ipynb](./07_operanet.ipynb). It uses UWB2 inputs prepared by OctoSense first, followed by the original preparation. Both routes use the released RF-CRATE trainer. The **Full suite** and **Paper protocol** scopes include this experiment. | Section 5, Published Work Reproduction |
+| [Linux JupyterLab](#run-on-linux) (e.g., 48 GB GPU) | [Run_All.ipynb](./Run_All.ipynb) | [Table_2_and_Figure_9.ipynb](./Table_2_and_Figure_9.ipynb) |
+| [Colab with a T4](#run-in-colab) | [Open Run_All.ipynb](https://colab.research.google.com/github/aiot-lab/OctoSense/blob/sensys27-ae-v1/release/artifact-evaluation/colab/Run_All.ipynb) | [Open Table_2_and_Figure_9.ipynb](https://colab.research.google.com/github/aiot-lab/OctoSense/blob/sensys27-ae-v1/release/artifact-evaluation/colab/Table_2_and_Figure_9.ipynb) |
 
-## Batch settings
+For the full evaluation, keep **Evaluation with training** in Cell 1 of **Run All** and run all cells. This covers Tables 1 and 2, Figs. 9 and 10, RF-CRATE and Wi-Fi switching.
 
-| Run scope | Experiments |
+For CPU checks, select **Evaluation without training** in Cell 1. Both scopes in `Run_All.ipynb` check all 11 archives before evaluation.
+
+| Scope | Hardware | Results |
+| --- | --- | --- |
+| **Evaluation with training** (default) | CUDA GPU | Cell 2 runs the same checks as the CPU option, RF-CRATE and Wi-Fi switching. Cell 3 trains all 13 Table 2 pairs. Cell 4 prints Table 2 and plots Fig. 9. |
+| **Evaluation without training** | CPU | Cell 2 displays the ten Table 1 views, shows current and published LLOC for all 13 pairs and runs the 24 Fig. 10 checks. Cells 3 and 4 skip training and plotting. |
+
+For **Table 2 and Fig. 9 only**, run all cells in `Table_2_and_Figure_9.ipynb` on a CUDA GPU. It needs no configuration. Skip it if you already ran the full evaluation.
+
+## Run in Colab
+
+Open the [Colab link for your chosen notebook](#choose-one-notebook) in a fresh runtime. Select **T4 GPU** for training or **CPU** for numerical checks. In `Run_All.ipynb`, check the scope in Cell 1. Choose **Runtime → Run all** and authorize Drive access. Use the PyTorch version provided by Colab. For training, allow space for extracted data in My Drive and about 76 GB of temporary disk space in the Colab runtime for HuPR.
+
+## Run on Linux
+
+Use Git, Python 3.12 and `venv`. Install `zstd` to extract the training archives. The commands below use CUDA 12.8. For CPU-only checks, replace `cu128` with `cpu`. RF-CRATE requires x86-64 Linux and network access on first setup for its separate Python 3.8, PyTorch 2.1.0 and CUDA 12.1 environment.
+
+```sh
+git clone --depth 1 --branch sensys27-ae-v1 https://github.com/aiot-lab/OctoSense.git
+cd OctoSense
+git rev-parse HEAD
+python3.12 -m venv ../octosense-env
+. ../octosense-env/bin/activate
+python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e '.[notebooks]' jupyterlab
+python -c "import torch, torchvision; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+export OCTOSENSE_CANDIDATE_ROOT="$PWD"
+export PYTHONDONTWRITEBYTECODE=1
+WORK=$(mktemp -d "$HOME/octosense-run.XXXXXXXX")
+cp release/artifact-evaluation/colab/Run_All.ipynb "$WORK/"
+cp release/artifact-evaluation/colab/Table_2_and_Figure_9.ipynb "$WORK/"
+cd "$WORK"
+python -m jupyter lab Run_All.ipynb
+```
+
+The last command opens `Run_All.ipynb`. For CPU checks, set `RUN_SCOPE = "Evaluation without training"` in Cell 1. For Table 2 and Fig. 9 alone, replace the last command with `python -m jupyter lab Table_2_and_Figure_9.ipynb`. In JupyterLab, choose **Run → Run All Cells**.
+
+These commands create working copies so saving results leaves the checkout unchanged. With the environment and all six Table 2 datasets in place, the paired notebook runs offline on Linux.
+
+HuPR setup reuses extracted ADC data in `~/octosense-inputs/hupr/`. Otherwise, it checks `~/octosense-archives/hupr/` for the original ZIP files under `radar/` and the annotation files under `annotations/`, then downloads any missing files.
+
+Both notebooks honor `OCTOSENSE_DRIVE_DATASET_ROOT` (archives) and `OCTOSENSE_ORIGINAL_DATASET_ROOT` (parent of the six input directories) if set before launching Jupyter.
+
+## Read the results
+
+The page numbers refer to the camera-ready paper. In `table2.csv`, each implementation has its own row. Compare the two `full_score` values for each pair. In the displayed table, these appear side by side under **Final evaluation**.
+
+| Paper location | Notebook output | What to check |
+| --- | --- | --- |
+| **Table 1**, p. 7, upper left · Datasets curated in OctoSense | Run All, Cell 2 | Expand the ten dataset views. Each shows ten sample metadata records for the selected modality and task. A view can cover part of the paper’s dataset total. |
+| **Table 2**, p. 8, top · Overall performance with and without OctoSense | Run All, Cell 2 for LLOC. Either notebook, Cell 4 for `table2.md` and `table2.csv` | Read each pair as **without / with OctoSense**. Compare [Current LLOC and Published LLOC](#hupr-and-lloc) (`lloc` and `paper_lloc` in the CSV), first-batch time, mean epoch time and peak GPU memory. Expect similar **Final evaluation** scores within each row. |
+| **Fig. 9**, p. 8, left · Training loss curves | Either notebook, Cell 4 · `wifi-gait-loss.png` and `.pdf` | On WiFi Gait, compare (a) STFNet and (b) RFNet separately. Within each panel, the two curves should be close and generally decrease over their common epochs. `training-loss.csv` contains the measured losses. |
+| **Fig. 10**, p. 8, right · Example of operator-axis misuse | Run All, Cell 2 | S4 checks for a missing axis. All 24 synthetic errors should be detected before training. |
+| **§5, Published Work Reproduction**, p. 7, right · RF-CRATE | Run All, Cell 2 · OPERAnet UWB2 | Check the completed epochs (up to 100 per path) and prediction agreement on 144 examples. The original run scored 96/144 on both paths with identical predictions. |
+| **Supplementary demo** · Wi-Fi switching | Run All, Cell 2 | Check the three dataset and model combinations, each trained for three epochs. This demo has no numbered paper figure. |
+
+Under `OctoSense-results/` in your Linux home or My Drive, use the path printed by the notebook.
+
+| Run | Output |
 | --- | --- |
-| **Dataset access** | Open the packaged DatasetView for each selected dataset and display up to ten randomly sampled metadata rows. This scope runs on CPU. |
-| **Quick review** | Semantic checks and the OctoNet notebook, including its Table 2 comparison when enabled. |
-| **Full suite** | All ten dataset notebooks with T4 sample budgets, semantic checks, both RF-CRATE UWB2 routes, the three-configuration Wi-Fi switching demonstration, and all 13 Table 2 comparisons when enabled. |
-| **All samples** | Full splits with the selected epoch budget. |
-| **Paper protocol** | The full experiment set with each experiment's recorded training configuration. |
+| Evaluation with training | `run-all/recorded/batches/<batch-id>/results.html` after Cell 4. Training files are under `table2/<run-id>/` beside the report. |
+| Evaluation without training | `without-training/batches/<batch-id>/results.html` after Cell 2 |
+| Table 2 and Fig. 9 only | `original-table2/<run-id>/` after Cell 4 |
 
-The Wi-Fi switching demonstration uses the same short sample profile for its three configurations in every suite scope. It uses the selected epoch budget, or three epochs in Paper protocol.
+## Table 2 and Fig. 9
 
-The global training presets set the epoch budget for trainable experiments. Choose **quickstart** for 1, **fast** for 3 (default), **full** for 30, or **custom** and enter a positive number. **Paper protocol** uses the recorded epochs. `RUN_PAIRED_EXP` controls the Table 2 comparisons for the selected dataset notebooks. Unchecking it skips the Table 2 runs.
+Both notebooks override the default `epochs` in the [protocol files](../pairs/_neutral/protocol/) with the same [training plan](../tools/table2_training.py). WiFi Gait/STFNet and WiFi Gait/RFNet train for up to 50 and 20 epochs per arm, respectively, with independent early stopping. Each of the other 11 pairs trains for three epochs per arm. Rerunning Cell 4 redraws the results without retraining.
 
-The top progress bar tracks the batch. The current dataset below it shows data preparation, the training epoch and batch when available, testing, and report saving. Each dataset has a metadata card; the training and test lines use the effective model and loader settings.
+- **Timing.** Mean epoch time and the **3-epoch score** use epochs 1–3. Peak memory covers the whole run. For Widar3/RFNet and WiFi Gait/RFNet, the batch size is 32 on a 48 GB GPU. On a T4 or any GPU with less than 20 GiB of memory, both notebooks automatically use 16 for these two pairs. Treat these reduced-batch runs as execution checks.
+- **HuPR.** Each HuPR row identifies its input. Use the Linux raw ADC path to compare timings with Table 2.
 
-## Dataset notebooks
+### Hardware and runtime
 
-| Dataset | Notebook | Paper |
+- **Linux · raw HuPR ADC.** On an RTX 4090 and a Xeon Gold 5418Y (PyTorch 2.10.0, CUDA 12.8), the epoch times in Table 2 add up to about **10 h 34 min** for 13 pairs at three epochs per arm. The four HuPR pairs account for **7 h 12 min** of that total, including conversion from raw ADC to radar maps during training.
+- **Colab T4 · precomputed HuPR maps.** Both notebooks use precomputed maps to save CPU time. Our two earlier **Full suite + fast** runs (PyTorch 2.14.1, CUDA 13.0) used sample subsets and took about **2 h 1 min** each.
+
+We have not measured the total runtime of the current **Evaluation with training**, which uses full splits and longer WiFi Gait runs.
+
+Two runs with the same seed on the shared RTX 4090 server gave identical evaluation scores. Mean training time per epoch varied by −13% to +16% without OctoSense and −12% to +12% with OctoSense.
+
+## HuPR and LLOC
+
+**Current LLOC** measures the 26 [training scripts](../pairs/) used by both notebooks. **Published LLOC** gives the camera-ready Table 2 values stored under `paper` in the [protocol files](../pairs/_neutral/protocol/).
+
+For Widar3/STFNet, the earlier protocol listed **159 / 16**. The paper reports **112 / 15** and the current scripts measure **126 / 17**. For HuPR/UniTS, the earlier **146.06 s** per epoch without OctoSense used preloaded radar maps. Table 2 reports **2,626.12 / 2,403.91 s** per epoch with raw ADC.
+
+We adapted all 26 scripts to the current dataset layout. Following the OctoSense redesign, we also migrated the 13 OctoSense scripts to the new training API. Both implementations in each pair use the same initial weights and data splits.
+
+The [counter](../tools/count_lloc.py) counts workflow calls in the Python syntax tree. It excludes orchestration, shared evaluation code, model definitions and framework internals. For HuPR, it includes both input paths and counts [`_hupr_reference.py`](../pairs/_hupr_reference.py) once per baseline.
+
+Run either command from the repository root.
+
+**Compare the current and published LLOC for all 13 pairs**
+
+```sh
+python release/artifact-evaluation/tools/count_lloc.py --all
+```
+
+**Reproduce the published LLOC from the [archived Table 2 scripts](../reference/table2-original/)**
+
+```sh
+(cd release/artifact-evaluation/reference/table2-original &&
+  python release/artifact-evaluation/tools/count_lloc.py --all)
+```
+
+Each entry is **without / with OctoSense**. Click a current count to inspect its script. Change is current minus published.
+
+| Dataset / model | Current LLOC | Published LLOC | Change |
+| --- | ---: | ---: | ---: |
+| Widar3 / STFNet | [126](../pairs/widar3_stfnet/without_octosense.py) / [17](../pairs/widar3_stfnet/with_octosense.py) | 112 / 15 | +14 / +2 |
+| Widar3 / RFNet | [126](../pairs/widar3_rfnet/without_octosense.py) / [17](../pairs/widar3_rfnet/with_octosense.py) | 112 / 15 | +14 / +2 |
+| Widar3 / UniTS | [126](../pairs/widar3_units/without_octosense.py) / [17](../pairs/widar3_units/with_octosense.py) | 112 / 15 | +14 / +2 |
+| WiFi Gait / STFNet | [110](../pairs/widargait_stfnet/without_octosense.py) / [18](../pairs/widargait_stfnet/with_octosense.py) | 97 / 15 | +13 / +3 |
+| WiFi Gait / RFNet | [110](../pairs/widargait_rfnet/without_octosense.py) / [18](../pairs/widargait_rfnet/with_octosense.py) | 97 / 15 | +13 / +3 |
+| WiFi Gait / UniTS | [110](../pairs/widargait_units/without_octosense.py) / [18](../pairs/widargait_units/with_octosense.py) | 97 / 15 | +13 / +3 |
+| MM-Fi / ResNet18 | [69](../pairs/mmfi_wifi_resnet18/without_octosense.py) / [12](../pairs/mmfi_wifi_resnet18/with_octosense.py) | 63 / 10 | +6 / +2 |
+| XRF55 / ResNet18 | [63](../pairs/xrf55_wifi_resnet18/without_octosense.py) / [12](../pairs/xrf55_wifi_resnet18/with_octosense.py) | 58 / 10 | +5 / +2 |
+| OctoNet / ResNet18 | [98](../pairs/octonet_mmwave_resnet18/without_octosense.py) / [15](../pairs/octonet_mmwave_resnet18/with_octosense.py) | 93 / 13 | +5 / +2 |
+| HuPR / ResNet18 | [146](../pairs/hupr_resnet18/without_octosense.py) / [22](../pairs/hupr_resnet18/with_octosense.py) | 109 / 12 | +37 / +10 |
+| HuPR / STFNet | [147](../pairs/hupr_stfnet/without_octosense.py) / [22](../pairs/hupr_stfnet/with_octosense.py) | 106 / 13 | +41 / +9 |
+| HuPR / RFNet | [145](../pairs/hupr_rfnet/without_octosense.py) / [22](../pairs/hupr_rfnet/with_octosense.py) | 108 / 12 | +37 / +10 |
+| HuPR / UniTS | [145](../pairs/hupr_units/without_octosense.py) / [22](../pairs/hupr_units/with_octosense.py) | 108 / 13 | +37 / +9 |
+
+## Prepare all inputs
+
+| Dataset | Snapshot archive | Input |
 | --- | --- | --- |
-| OctoNet | [01_octonet.ipynb](./01_octonet.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| Widar3.0 | [02_widar3.ipynb](./02_widar3.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| WidarGait (WiFi Gait) | [03_widargait.ipynb](./03_widargait.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| MM-Fi | [04_mmfi.ipynb](./04_mmfi.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| XRF55 | [05_xrf55.ipynb](./05_xrf55.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| HuPR | [06_hupr.ipynb](./06_hupr.ipynb) | Section 4, Table 1; Section 5, Table 2 in Cell 7 |
-| OPERAnet | [07_operanet.ipynb](./07_operanet.ipynb) | Section 4, Table 1; Section 5, Published Work Reproduction |
-| CSI-Bench | [08_csi_bench.ipynb](./08_csi_bench.ipynb) | Section 4, Table 1 |
-| SignFi | [09_signfi.ipynb](./09_signfi.ipynb) | Section 4, Table 1 |
-| FallDar | [10_falldar.ipynb](./10_falldar.ipynb) | Section 4, Table 1 |
+| OctoNet | `octonet.tar.zst` | mmWave point clouds for activity recognition |
+| Widar3 | `widar3.tar.zst` | Wi-Fi CSI and gesture labels |
+| WiFi Gait | `widargait.tar.zst` | Wi-Fi CSI and subject identities |
+| MM-Fi | `mmfi.tar.zst` | Wi-Fi CSI amplitude and action labels |
+| XRF55 | `xrf55.tar.zst`, `xrf55_scene1_wifi_features.tar.zst` | Raw Wi-Fi CSI in the first archive. Table 2 uses the precomputed Wi-Fi features from both parts of Scene 1 in the second archive. |
+| HuPR | `hupr.tar.zst` | The archive contains pose annotations and precomputed radar maps for Colab. Linux training automatically downloads horizontal and vertical ADC captures and annotations separately. |
+| OPERAnet | `operanet.tar.zst` | UWB channel impulse responses, including UWB2 for RF-CRATE |
+| CSI-Bench | `csi_bench.tar.zst` | Wi-Fi CSI for human activity recognition |
+| SignFi | `signfi.tar.zst` | Wi-Fi CSI for sign recognition |
+| FallDar | `falldar.tar.zst` | Wi-Fi CSI for fall detection |
 
-Keep the default settings for an initial run. Dataset notebooks expose task or model choices where applicable, followed by advanced settings. In notebooks that include Cell 7, Cell 7 uses the selected sample profile and its own epoch control when opened independently.
+## Archiving
 
-## Data inputs
-
-In the default T4 profile, Widar3.0, WidarGait, HuPR and XRF55 Table 2 prefer their respective `*_t4_default_v1.tar.zst` archives in the shared datasets folder. The original archives also work. **All samples** and **Paper protocol** use the full sources.
-
-The default dataset path is `MyDrive/OctoSense/datasets`. Keep the published archive layout, including metadata and annotation files used to index the signals.
-
-- The semantic checks use synthetic samples by default. Their optional real-data mode reads Widar3, HuPR, and WidarGait.
-- Widar3 requires `metas.csv` and the CSI receiver captures used by the cross-domain split. OctoNet requires `cut_manual.csv` and the five mmWave nodes it indexes.
-- For the MM-Fi pair, select Wi-Fi. optional CSI-Bench training uses its task metadata, label mapping, split files, and the HDF5 recordings they reference, including recordings under `Multitask/sub_Human_h5` for the shared tasks.
-- HuPR uses `radar_maps/single_N.pkl` and the three `annotations/hrnet_annot_*.json` files for the notebook and its four pairs.
-- XRF55 uses its packaged metadata for Table 1 and `WiFi/Scene_*/` DAT captures for optional standalone model training. Table 2 requires both Wi-Fi feature trees from the [authors' preprocessed release](https://github.com/airslab2020/XRF55-repo#dataset-download-links). The shared datasets include both published Wi-Fi volumes in `xrf55_scene1_wifi_features.tar.zst`; an extracted publisher layout is also accepted. The notebook also accepts a compatible legacy archive named `xrf55_preprocessed.tar.zst` or `xrf55.tar.zst`. The XRF55 batch checks source metadata before training and saves the Table 1 report independently. Cell 7 stages 1,650 selected arrays for the T4 profile or the full 66.39 GiB feature payload for all samples; when space is needed or batch cleanup is enabled, it releases only receipt-owned local raw captures after the Table 1 report is saved. Drive inputs and reports are retained.
-- OPERAnet requires the UWB2 CSVs used by RF-CRATE. The notebook fetches the pinned RF-CRATE author code and prepares a separate Linux x86_64 Python 3.8 / PyTorch 2.1 CUDA environment for both training runs.
-- Optional FallDar training requires publisher-authorized raw DAT files in `dat/`. Its capture ID labels ship with OctoSense.
-
-## Find the generated outputs
-
-By default, the batch writes to `MyDrive/OctoSense-results/<scope>/<budget>/`. That directory contains `batch_run_status.json`, `executed_notebooks/`, and the per-dataset results. Each dataset notebook prints the report location before batch cleanup. Paired reports and diagnostic logs are stored under the dataset's `paired_ae/` and `diagnostics/` directories.
-
-The final batch cell displays Table 1, Fig. 10, Table 2, RF-CRATE and the Wi-Fi switching demonstration. It reads the reports indexed by the current batch and marks verified reused results. A private copy is saved under `batches/<batch_id>/results.html` with its machine-readable `results.json`.
-
-RF-CRATE writes `operanet/rfcrate_uwb2/<run_id>/summary.json` under the results directory. The semantic-check notebook prints its report path in Cell 5.
+After the artifact passes evaluation, we plan to archive the evaluated code, including `release/artifact-evaluation/`, on Zenodo and provide a DOI. The archive will contain public links to third-party datasets and exclude their data files.

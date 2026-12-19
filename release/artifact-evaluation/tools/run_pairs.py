@@ -309,6 +309,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if (AE_ROOT / "RELEASE.json").is_file():
+        runtime = _load_module("_ae_release_runtime", AE_ROOT / "tools" / "candidate_runtime.py")
+        root = AE_ROOT.parents[1]
+        digest, wheel = runtime.identify_candidate(root)
+        if wheel is None and _framework_root() != (root / "src/octosense").resolve():
+            raise RuntimeError(
+                "The installed OctoSense package is from another checkout. "
+                "Run 'python -m pip install -e .' at the root of the evaluation checkout."
+            )
+        print(f"[OctoSense] sha256={digest}", flush=True)
     with tempfile.TemporaryDirectory(prefix="octosense-ae-state-") as state_dir:
         return _run(args, Path(state_dir))
 
@@ -380,7 +390,7 @@ def _run(args: argparse.Namespace, state_dir: Path) -> int:
                 sources.append(NEUTRAL_DIR / "forbid_octosense.py")
                 sources.extend(PAIRS_DIR / name for name in reference_modules)
             elif dataset_name == "hupr":
-                sources.extend([PAIRS_DIR / "_hupr_octosense.py", NEUTRAL_DIR / "hupr_captures.py"])
+                sources.append(NEUTRAL_DIR / "hupr_captures.py")
             inputs = {
                 "dataset": dataset,
                 "num_workers": args.num_workers,

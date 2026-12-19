@@ -435,7 +435,7 @@ def register_source_state(model):
 
 
 class STFNetClassifier(STFNet):
-    """Configurable RF-CRATE STFNet classifier matching ``octo.models.load('rfcrate_stfnet')``."""
+    """Configurable RF-CRATE STFNet classifier matching ``octo.models.load('stfnet', **overrides)``."""
 
     def __init__(
         self,

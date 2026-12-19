@@ -1,4 +1,4 @@
-"""Count workflow LLOC for paired AE arms using the paper's v4 AST call-site rule."""
+"""Count workflow LLOC in the current AE source and compare with camera-ready Table 2."""
 
 from __future__ import annotations
 
@@ -196,7 +196,7 @@ def count_arm_lloc(arm_path: str | Path) -> dict[str, Any]:
 
 
 def compare_pair_lloc(pair_key: str) -> dict[str, Any]:
-    """Compare rewritten pair LLOC against frozen paper Table 3 values."""
+    """Compare current arm and helper counts with the references in Table 2."""
     harness = _load_module("_ae_tools_neutral_harness", NEUTRAL_DIR / "harness.py")
     protocol, _ = harness.load_protocol(pair_key)
     paper = protocol["paper"]
@@ -215,20 +215,17 @@ def compare_pair_lloc(pair_key: str) -> dict[str, Any]:
 
     wo_stats = count_arm_lloc(wo_path)
     w_stats = count_arm_lloc(w_path)
+    for stats in (wo_stats, w_stats):
+        stats["lloc_by_file"] = {
+            Path(stats["path"]).relative_to(AE_ROOT).as_posix(): stats["lloc"]
+        }
     if protocol["dataset"] == "hupr":
-        for stats, helper_name in (
-            (wo_stats, "_hupr_reference.py"),
-            (w_stats, "_hupr_octosense.py"),
-        ):
-            helper = count_arm_lloc(PAIRS_DIR / helper_name)
-            stats["included_files"] = [stats["path"], helper["path"]]
-            for key in ("lloc", "loc", "physical_lloc", "ast_statement_lloc"):
-                stats[key] += helper[key]
-    if protocol["dataset"] == "widar3":
-        helper = count_arm_lloc(PAIRS_DIR / "_widar3_packet_filter.py")
-        w_stats["included_files"] = [w_stats["path"], helper["path"]]
+        helper_path = PAIRS_DIR / "_hupr_reference.py"
+        helper = count_arm_lloc(helper_path)
+        wo_stats["included_files"] = [wo_stats["path"], helper["path"]]
+        wo_stats["lloc_by_file"][helper_path.relative_to(AE_ROOT).as_posix()] = helper["lloc"]
         for key in ("lloc", "loc", "physical_lloc", "ast_statement_lloc"):
-            w_stats[key] += helper[key]
+            wo_stats[key] += helper[key]
     repro_wo = wo_stats["lloc"]
     repro_w = w_stats["lloc"]
 
@@ -258,27 +255,25 @@ def compare_pair_lloc(pair_key: str) -> dict[str, Any]:
 
 
 def format_markdown(rows: list[dict[str, Any]]) -> str:
-    """Render LLOC comparison rows as a Markdown table."""
+    """Show the current workflows first and label the printed references separately."""
     lines = [
-        (
-            "| Pair | Status | Paper w/o | Repro w/o | w/o Ratio | Paper w/ | Repro w/ "
-            "| w/ Ratio | Paper Red. | Repro Red. | Same Order |"
-        ),
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| Pair | Current LLOC (w/o / w/) | Published LLOC (w/o / w/) | Change (w/o / w/) |",
+        "| --- | ---: | ---: | ---: |",
     ]
     for row in rows:
-        if row["status"] != "measured":
-            lines.append(
-                f"| `{row['pair_key']}` | pending | {row['paper_wo']} | - | - | "
-                f"{row['paper_w']} | - | - | - | - | - |"
-            )
-            continue
-        lines.append(
-            f"| `{row['pair_key']}` | measured | {row['paper_wo']} | {row['repro_wo']} | "
-            f"{row['wo_ratio']:.2f}x | {row['paper_w']} | {row['repro_w']} | "
-            f"{row['w_ratio']:.2f}x | -{row['paper_reduction_pct']:.2f}% | "
-            f"-{row['repro_reduction_pct']:.2f}% | {'YES' if row['same_order'] else 'NO'} |"
-        )
+        published = f"{row['paper_wo']} / {row['paper_w']}"
+        current = change = "—"
+        if row["status"] == "measured":
+            wo, w = row["repro_wo"], row["repro_w"]
+            current = f"{wo} / {w}"
+            change = f"{wo - row['paper_wo']:+d} / {w - row['paper_w']:+d}"
+        lines.append(f"| `{row['pair_key']}` | {current} | {published} | {change} |")
+    lines.extend([
+        "",
+        "Each cell shows without / with OctoSense. Current LLOC counts the training scripts "
+        "in `pairs/`, including `pairs/_hupr_reference.py` once per HuPR baseline. "
+        "Published LLOC comes from camera-ready Table 2. Change = current minus published.",
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -297,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     harness = _load_module("_ae_tools_neutral_harness", NEUTRAL_DIR / "harness.py")
     keys = harness.list_protocol_keys() if args.all else [args.pair]
     rows = [compare_pair_lloc(key) for key in keys]
-    payload = {"rule_version": "comparison-ast-call-sites-v4", "pairs": rows}
+    payload = {"rule_version": LLOC_AST_RULE_VERSION, "pairs": rows}
     md_text = format_markdown(rows)
 
     if args.json_out is not None:
@@ -307,8 +302,6 @@ def main(argv: list[str] | None = None) -> int:
         args.md_out.parent.mkdir(parents=True, exist_ok=True)
         args.md_out.write_text(md_text, encoding="utf-8")
 
-    print(json.dumps(payload, indent=2))
-    print()
     print(md_text, end="")
     return 0
 

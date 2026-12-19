@@ -1,4 +1,4 @@
-"""Aggregate 13-pair AE run results against frozen paper Table 3 values."""
+"""Compare 13 paired AE runs with the camera-ready Table 2 references."""
 
 from __future__ import annotations
 
@@ -409,7 +409,7 @@ def build_comparison_summary(
 
 
 def render_comparison_markdown(summary: dict[str, Any]) -> str:
-    """Render side-by-side Paper Table 3 vs AE reproduction Markdown table."""
+    """Render paired results and the corresponding Table 2 reference values."""
     lines = [
         "# OctoSense 13-Pair Artifact Evaluation Comparison",
         "",
@@ -417,10 +417,13 @@ def render_comparison_markdown(summary: dict[str, Any]) -> str:
         f"- Pending pairs: **{summary['pending_pairs']}**",
         f"- Invalid pairs: **{summary['invalid_pairs']}**",
         "",
+        "Brackets contain camera-ready Table 2 values. Current LLOC is counted from "
+        "the AE source, including the independent HuPR baseline preparation file, even for unrun pairs.",
+        "",
         (
             "| Pair | Status | Split SHA | Init SHA | 1st-batch (w/o -> w/) [Paper] "
-            "| Epoch s (w/o -> w/) [Paper] | Peak GB (w/o / w/) [Paper] "
-            "| LLOC (w/o -> w/) [Paper] | Primary Metric (w/o / w/) |"
+            "| Epoch s (w/o -> w/) [Paper] | Peak GiB (w/o / w/) [Paper] "
+            "| Current LLOC (w/o -> w/) [Paper] | Primary Metric (w/o / w/) |"
         ),
         "| --- | --- | :---: | :---: | --- | --- | --- | --- | --- |",
     ]

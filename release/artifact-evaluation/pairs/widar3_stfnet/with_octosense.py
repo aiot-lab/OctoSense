@@ -2,7 +2,6 @@
 
 from _neutral import harness
 from _neutral.t4_subset import subset_views
-from _widar3_packet_filter import Widar3PacketOrderLowpass
 
 import octosense as octo
 
@@ -27,7 +26,8 @@ transform = T.compose(
     [
         T.SubcarrierL1Normalize(subc_axis="subc"),
         T.AdjacentRxConjugate(rx_axis="rx"),
-        Widar3PacketOrderLowpass(),
+        # RF-CRATE applies the 60 / 500 lowpass twice in packet order.
+        T.ButterworthFilter(cutoff_cycles_per_sample=0.06, order=6, passes=2),
         T.AmplitudePhase(),
         T.CenterCropOrTailPad(axis_name="time", target_length=2560),
         T.AutoAlign(

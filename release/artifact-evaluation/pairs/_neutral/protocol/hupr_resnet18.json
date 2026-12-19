@@ -324,13 +324,13 @@
   },
   "state_dict_prefix": "model.",
   "paper": {
-    "first_batch_wo": 0.61,
-    "first_batch_w": 1.0,
-    "epoch_wo": 46.44,
-    "epoch_w": 58.82,
-    "mem_wo": 0.23,
-    "mem_w": 0.23,
-    "lloc_wo": 122,
+    "first_batch_wo": 0.71,
+    "first_batch_w": 0.83,
+    "epoch_wo": 369.52,
+    "epoch_w": 419.76,
+    "mem_wo": 0.28,
+    "mem_w": 0.28,
+    "lloc_wo": 109,
     "lloc_w": 12
   }
 }

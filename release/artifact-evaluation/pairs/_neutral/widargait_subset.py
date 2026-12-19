@@ -1,4 +1,4 @@
-"""Restore the published default cohort from a lossless WidarGait archive."""
+"""Restore the sample IDs for the standalone WidarGait fast preset."""
 from __future__ import annotations
 
 import hashlib
@@ -14,7 +14,7 @@ def load_manifest(root, *, seed, active, caps):
     if not path.is_file():
         return None
     if not active:
-        raise ValueError("The WidarGait compact archive supports only the default T4 profile; select the full archive")
+        raise ValueError("The compact WidarGait archive is for free_t4_fast only. Use widargait.tar.zst for the full evaluation.")
     manifest = json.loads(path.read_text())
     if (manifest.get("version") != 1 or manifest.get("dataset") != "widargait"
             or manifest.get("seed") != seed or manifest.get("caps") != caps):

@@ -56,13 +56,15 @@ def render_suite_report(
     table2_html, table2_rows = render_table2_report(
         repo, results, candidate, selected_datasets, run_config, paired, batch_id=batch_id
     )
-    report = {"batch_id": batch_id, "candidate_sha256": candidate, "sections": {}, "errors": []}
+    report = {"batch_id": batch_id, "candidate_sha256": candidate,
+              "run_config": run_config, "sections": {}, "errors": []}
     previews, semantic, rfcrate, wifi = [], "", "", ""
     selected = set(status["selected_datasets"])
     for feature, requested in (expected_features or {}).items():
         if requested != (feature in selected):
             report["errors"].append(f"{feature}: batch selection differs from the requested scope")
-    rfcrate_selected = "operanet" in selected and run_config.get("run_mode") != "dataset_access"
+    mode = run_config.get("run_mode")
+    rfcrate_selected = "operanet" in selected and mode not in {"dataset_access", "no_training"}
     seen = set()
     for entry in status["runs"]:
         ds = entry["dataset_id"]
@@ -239,11 +241,16 @@ def render_suite_report(
                         counts.append((count, total))
                     if counts[0] != counts[1]:
                         raise ValueError("RF-CRATE sample counts differ")
-                    rfcrate = provenance + _table(
-                        ["Preparation", "Accuracy", "Evaluated samples", "Test split"],
+                    rfcrate = provenance + "<p>Labels and predictions match on both paths.</p>"
+                    rfcrate += _table(
+                        [
+                            "Preparation", "Epochs completed", "Accuracy",
+                            "Evaluated samples", "Test split",
+                        ],
                         [
                             (
                                 name,
+                                arm.get("actual_epochs_completed", "—"),
                                 f"{arm['sample_accuracy_evaluated_subset']:.2%}",
                                 arm["evaluated_sample_count"],
                                 arm["test_split_count"],
@@ -303,18 +310,55 @@ def render_suite_report(
         ["Experiment", "Status", "Execution"],
         [(ds, item["status"], item["execution_mode"]) for ds, item in report["sections"].items()],
     )
-    output += "<h3>Table 1 — Dataset access</h3>" + (
+    output += "<h3>Table 1 — Datasets curated in OctoSense (p. 7, upper left)</h3>" + (
         "".join(previews) or "<p>No verified dataset previews.</p>"
     )
-    output += "<h3>Fig. 10 — Semantic checks</h3>" + (semantic or "<p>Not run or unavailable.</p>")
+    if not paired and mode in {"paper_full", "no_training"}:
+        from run_original_table2 import ARMS, PAIR_KEYS, measure_lloc, published_lloc
+        from table2_training import label as pair_label
+
+        counts = {key: measure_lloc(key) for key in PAIR_KEYS}
+        references = {key: published_lloc(key) for key in PAIR_KEYS}
+        report["lloc"] = counts
+        report["paper_lloc"] = references
+        output += (
+            "<h3>Table 2 — Logical lines of code (p. 8, top)</h3>"
+            "<p>Each cell shows without / with OctoSense. Current LLOC counts the training "
+            "scripts in <code>pairs/</code>, including the HuPR baseline helper. "
+            "Published LLOC comes from camera-ready Table 2.</p>"
+        )
+        def both_arms(row):
+            return " / ".join(str(row[arm]) for arm in ARMS)
+
+        output += _table(
+            ["Dataset / model", "Current LLOC", "Published LLOC"],
+            [
+                [pair_label(key), both_arms(counts[key]), both_arms(references[key])]
+                for key in PAIR_KEYS
+            ],
+        )
     output += (
-        table2_html
-        + "<h3>RF-CRATE — OPERAnet UWB2</h3>"
-        + (rfcrate or "<p>Not run or unavailable.</p>")
+        "<h3>Fig. 10 — Operator-axis misuse (p. 8, right)</h3>"
+        "<p>S4 tests a missing axis. All 24 synthetic errors should be detected.</p>"
+        + (semantic or "<p>Not run or unavailable.</p>")
     )
-    output += "<h3>Wi-Fi dataset and model switching</h3>" + (
-        wifi or "<p>Not run or unavailable.</p>"
-    )
+    if mode == "no_training":
+        output += (
+            "<p>Evaluation without training ends here. No models were trained. "
+            "For GPU training in Colab or Linux Jupyter, choose one notebook in "
+            "<code>release/artifact-evaluation/colab/</code>. "
+            "Use <code>Run_All.ipynb</code> for the full evaluation or "
+            "<code>Table_2_and_Figure_9.ipynb</code> for Table 2 and Fig. 9 only.</p>"
+        )
+    else:
+        output += (
+            table2_html
+            + "<h3>RF-CRATE — OPERAnet UWB2 (§5, Published Work Reproduction, p. 7)</h3>"
+            + (rfcrate or "<p>Not run or unavailable.</p>")
+        )
+        output += "<h3>Wi-Fi dataset and model switching (supplementary demo)</h3>" + (
+            wifi or "<p>Not run or unavailable.</p>"
+        )
     if report["errors"]:
         output += _table(["Report errors"], [(error,) for error in report["errors"]])
     if path.read_bytes() != snapshot:
@@ -322,3 +366,66 @@ def render_suite_report(
     if paired:
         (results / f"table2_{batch_id}.html").write_text(table2_html, encoding="utf-8")
     return output + "</section>", report
+
+
+def save_full_report(dataset_html, batch, batch_dir, completed, output, table):
+    """Join only the dataset checks and training runs from this invocation."""
+    import base64
+
+    from colab_storage import atomic_json, atomic_text
+    from table2_training import ARMS, plan
+
+    budgets = plan("all")
+    headers, rows, flags = table
+    if (
+        batch["batch_id"] != batch_dir.name
+        or batch["status"] != "completed"
+        or batch.get("run_config") != {"run_mode": "paper_full", "epochs": None}
+        or len(batch["sections"]) != 12
+        or list(completed) != list(budgets)
+        or len(rows) != len(budgets)
+        or output.resolve().parent != (batch_dir / "table2").resolve()
+    ):
+        raise ValueError("Expected the dataset batch and all 13 training pairs from this run.")
+    for key, result in completed.items():
+        run = Path(result["run_dir"]).resolve()
+        if (
+            run.parent != (output / key).resolve()
+            or result["pair"] != key
+            or result["candidate_sha256"] != batch["candidate_sha256"]
+            or result["lloc"] != batch["lloc"].get(key)
+            or result["paper_lloc"] != batch["paper_lloc"].get(key)
+            or result["input_representation"] != (
+                batch["hupr_source"] if key.startswith("hupr_") else "default"
+            )
+            or any(result["arms"][arm]["epochs"] != budgets[key] for arm in ARMS)
+            or json.loads((run / "summary.json").read_text()) != result
+        ):
+            raise ValueError(f"Training results do not match this batch for {key}.")
+    figure = base64.b64encode((output / "wifi-gait-loss.png").read_bytes()).decode("ascii")
+    section = (
+        "<h3>Table 2 · without / with OctoSense (p. 8, top)</h3>"
+        "<p>Current LLOC counts the scripts trained in this run, including the HuPR baseline "
+        "helper. Published LLOC comes from camera-ready Table 2. Mean epoch time uses epochs 1–3. "
+        "Peak memory covers the entire run. Compare the two final scores in each row. "
+        "For HuPR, lower MPJPE is better.</p>"
+        + _table(headers, rows)
+    )
+    if batch["hupr_source"] == "radar_map":
+        section += (
+            "<p>HuPR uses precomputed radar maps in Colab. For the paper’s raw ADC timing, "
+            "run <code>colab/Run_All.ipynb</code> or "
+            "<code>colab/Table_2_and_Figure_9.ipynb</code> on Linux.</p>"
+        )
+    if flags:
+        section += "<p>Execution check only — " + html.escape(", ".join(flags)) + "</p>"
+    section += (
+        "<h3>Fig. 9 · WiFi Gait training loss (p. 8, left)</h3>"
+        "<p>Compare (a) STFNet and (b) RFNet separately. In each panel the two curves "
+        "should be close and generally decrease over their common epochs.</p>"
+        f'<img style="max-width:100%" alt="STFNet and RFNet training loss" src="data:image/png;base64,{figure}">'
+    )
+    full_html = dataset_html.removesuffix("</section>") + section + "</section>"
+    atomic_json(batch_dir / "results.json", dict(batch, table2=completed))
+    atomic_text(batch_dir / "results.html", full_html)
+    print(f"Complete report with Table 2 and Fig. 9 saved to {batch_dir / 'results.html'}")

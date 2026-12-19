@@ -54,15 +54,17 @@ CANONICAL_PAIR_KEYS: tuple[str, ...] = (
 
 
 def list_protocol_keys() -> list[str]:
-    """Return the canonical Table 3 ordered list of pair keys that have protocol JSONs."""
+    """Return the canonical Table 2 ordered list of pair keys that have protocol JSONs."""
     available = {path.stem for path in PROTOCOL_DIR.glob("*.json")}
     ordered = [key for key in CANONICAL_PAIR_KEYS if key in available]
     extras = sorted(available - set(ordered))
     return ordered + extras
 
 
-def load_protocol(pair_key: str) -> tuple[dict[str, Any], str]:
-    """Load ``protocol/<pair_key>.json`` and return ``(payload, sha256_hex)``."""
+def load_protocol(
+    pair_key: str, *, hupr_source: str | None = None
+) -> tuple[dict[str, Any], str]:
+    """Return the effective protocol and its digest, including the selected HuPR input."""
     protocol_path = PROTOCOL_DIR / f"{pair_key}.json"
     if not protocol_path.is_file():
         raise FileNotFoundError(f"Protocol JSON not found for pair '{pair_key}': {protocol_path}")
@@ -70,6 +72,12 @@ def load_protocol(pair_key: str) -> tuple[dict[str, Any], str]:
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"Protocol JSON must be a JSON object: {protocol_path}")
+    if hupr_source is not None:
+        if payload["dataset"] != "hupr" or hupr_source not in {"raw_adc", "radar_map"}:
+            raise ValueError("HuPR input selection requires a HuPR pair and a supported source")
+        if payload["split"]["representation"] != hupr_source:
+            payload["split"]["representation"] = hupr_source
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return payload, hashlib.sha256(raw).hexdigest()
 
 
@@ -118,6 +126,8 @@ def setup(
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=0)
+    if pair_key.startswith("hupr_"):
+        parser.add_argument("--hupr-source", choices=("raw_adc", "radar_map"))
     mode = parser.add_mutually_exclusive_group(required=True) if reference else parser
     mode.add_argument(
         "--initial-state",
@@ -136,7 +146,7 @@ def setup(
             "CUDA was requested (--device cuda) but is unavailable on this host"
         )
 
-    protocol, protocol_sha = load_protocol(pair_key)
+    protocol, protocol_sha = load_protocol(pair_key, hupr_source=getattr(args, "hupr_source", None))
     cfg = copy.deepcopy(protocol)
     cfg["protocol_sha256"] = protocol_sha
     if args.epochs is not None:
@@ -541,6 +551,11 @@ def record(
         "protocol_sha256": str(cfg["protocol_sha256"]),
         "initial_state_sha256": initial_state_sha256,
         "split_sample_id_sha256": split_digests,
+        # Table 2 identifies the members of a split independently of iteration order.
+        # The ordered digest above also checks that both arms iterate the same IDs.
+        "split_membership_sha256": split_digest(
+            {name: sorted(ids) for name, ids in split_ids.items()}
+        )["overall"],
         "sample_counts": {str(k): len(v) for k, v in split_ids.items()},
         "primary_metric": primary_metric,
         "primary_metric_split": primary_split,
@@ -553,6 +568,8 @@ def record(
         "peak_memory_gb": None if peak_memory_gb is None else float(peak_memory_gb),
         "hardware": collect_hardware_info(args.device),
     }
+    if cfg["dataset"] == "hupr":
+        payload["input_representation"] = cfg["split"]["representation"]
     if arm == "with_octosense" and sys.modules.get("octosense") is not None:
         payload["framework_import"] = str(Path(sys.modules["octosense"].__file__).resolve())
     write_result(Path(args.output_dir) / "result.json", payload)
