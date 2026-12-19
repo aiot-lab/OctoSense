@@ -10,6 +10,14 @@ from typing import Any
 from octosense.benchmarks.artifacts.run_manifest import sha256_file
 from octosense.specs.schemas.run_manifest import RunManifest
 
+_REQUIRED_TIMING_FIELDS = frozenset({
+    "first_batch_sec",
+    "epoch_durations_sec",
+    "peak_memory_mb",
+})
+_ALLOWED_TIMING_FIELDS = _REQUIRED_TIMING_FIELDS | {"termination_reason"}
+_ALLOWED_TERMINATION_REASONS = frozenset({"epoch_budget", "early_stopping"})
+
 
 def _read_json_object(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -29,12 +37,19 @@ def _validate_result(result: dict[str, Any]) -> None:
     if not isinstance(metrics, dict) or not all(_finite_number(v) for v in metrics.values()):
         raise ValueError("Run metrics must be a flat mapping of finite numbers")
     timing = result["timing"]
-    if not isinstance(timing, dict) or timing.keys() != {
-        "first_batch_sec",
-        "epoch_durations_sec",
-        "peak_memory_mb",
-    }:
+    if (
+        not isinstance(timing, dict)
+        or not _REQUIRED_TIMING_FIELDS.issubset(timing.keys())
+        or not set(timing.keys()).issubset(_ALLOWED_TIMING_FIELDS)
+    ):
         raise ValueError("Run timing fields are missing or unexpected")
+    if (
+        "termination_reason" in timing
+        and timing["termination_reason"] not in _ALLOWED_TERMINATION_REASONS
+    ):
+        raise ValueError(
+            "Run timing termination_reason must be 'epoch_budget' or 'early_stopping'"
+        )
     durations = timing["epoch_durations_sec"]
     peak = timing["peak_memory_mb"]
     if (

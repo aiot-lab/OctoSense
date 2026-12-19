@@ -14,11 +14,12 @@ from octosense.transforms.core.base import BaseTransform
 from octosense.transforms.core.registry import ensure_operator_registry_bootstrapped
 from octosense.transforms.ops.axis import AxisNormalize
 from octosense.transforms.ops.einops import Rearrange, Reduce, Repeat
-from octosense.transforms.ops.temporal import AssumeNominalRate, ResampleTime
+from octosense.transforms.ops.temporal import AssumeNominalRate, ButterworthFilter, ResampleTime
 
 _TRANSFORM_FACTORIES: dict[str, Callable[[], BaseTransform]] = {
     "AssumeNominalRate": lambda: AssumeNominalRate(axis_name="time", rate_hz=100.0),
     "AxisNormalize": lambda: AxisNormalize(axis_name="time", method="l2"),
+    "ButterworthFilter": lambda: ButterworthFilter(cutoff_hz=10.0),
     "Rearrange": lambda: Rearrange("batch time subc -> batch (time subc)"),
     "Reduce": lambda: Reduce("batch time subc -> batch time", reduction="mean"),
     "Repeat": lambda: Repeat("batch time subc -> batch time subc rx", rx=1),

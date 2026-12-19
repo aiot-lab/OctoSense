@@ -459,6 +459,9 @@ class HuPRRadarMapPoseDataset:
         task (str): Declared task binding name.
         cache_captures (int): Maximum number of capture pickle payloads cached in memory
             per dataset instance (worker process).
+        index_captures: Index these capture IDs from the annotations, even before
+            the map files have been staged. Missing files fail on access. By
+            default the index covers the map files present in the local release.
     """
 
     def __init__(
@@ -469,6 +472,7 @@ class HuPRRadarMapPoseDataset:
         representation: str = "radar_map",
         task: str = "human-pose",
         cache_captures: int = 2,
+        index_captures: Sequence[int] | None = None,
     ) -> None:
         if (
             isinstance(cache_captures, bool)
@@ -491,12 +495,23 @@ class HuPRRadarMapPoseDataset:
             self.root,
         ]
         roots = [p for p in candidates if p.is_dir() and any(p.glob("single_*.pkl"))]
-        if len(roots) != 1:
+        if len(roots) > 1 or (not roots and index_captures is None):
             raise ValueError("Expected exactly one HuPR radar_maps root with single_*.pkl")
-        capture_root = roots[0]
+        capture_root = roots[0] if roots else self.root / "radar_maps"
 
         split_ids = _load_annotation_capture_index()
+        selected = None
+        if index_captures is not None:
+            if not isinstance(index_captures, Sequence) or not index_captures or any(
+                type(capture) is not int for capture in index_captures
+            ):
+                raise ValueError("HuPR index_captures requires a nonempty sequence of integers")
+            selected = set(index_captures)
+            known = {capture for ids in split_ids.values() for capture in ids}
+            if len(selected) != len(index_captures) or not selected <= known:
+                raise ValueError("HuPR index_captures must contain unique, known capture IDs")
         self.records: list[dict[str, Any]] = []
+        self.annotation_counts: dict[str, int] = {}
         for split, scene_ids in split_ids.items():
             annotation_candidates = [
                 self.root / "annotations" / f"hrnet_annot_{split}.json",
@@ -504,6 +519,8 @@ class HuPRRadarMapPoseDataset:
             ]
             found = [path for path in annotation_candidates if path.is_file()]
             if not found:
+                if selected is not None and selected.intersection(scene_ids):
+                    raise FileNotFoundError(f"Missing HuPR {split} annotations")
                 continue
             if len(found) != 1:
                 raise ValueError(f"Ambiguous HuPR {split} annotations")
@@ -511,9 +528,12 @@ class HuPRRadarMapPoseDataset:
             groups = json.loads(annotation_path.read_text(encoding="utf-8"))
             if not isinstance(groups, list) or len(groups) != len(scene_ids):
                 raise ValueError(f"{annotation_path}: expected {len(scene_ids)} capture groups")
+            self.annotation_counts[split] = sum(len(blocks) for blocks in groups)
             for scene_id, blocks in zip(scene_ids, groups, strict=True):
                 pkl_path = capture_root / f"single_{scene_id}.pkl"
-                if not pkl_path.is_file():
+                if selected is None and not pkl_path.is_file():
+                    continue
+                if selected is not None and scene_id not in selected:
                     continue
                 seen: set[int] = set()
                 for block in blocks:
@@ -581,6 +601,12 @@ class HuPRRadarMapPoseDataset:
             return cached
         while len(self._capture_cache) >= self._max_cached_captures:
             self._capture_cache.popitem(last=False)
+        entry = self._read_capture(pkl_path)
+        self._capture_cache[pkl_path] = entry
+        return entry
+
+    @staticmethod
+    def _read_capture(pkl_path: Path) -> tuple[Sequence[object], Sequence[object]]:
         with pkl_path.open("rb") as handle:
             payload = _RadarMapUnpickler(handle).load()
         if not isinstance(payload, dict) or "hori" not in payload or "vert" not in payload:
@@ -598,9 +624,7 @@ class HuPRRadarMapPoseDataset:
             raise ValueError(
                 f"{pkl_path}: unequal or empty horizontal/vertical radar map sequences"
             )
-        entry = (hori, vert)
-        self._capture_cache[pkl_path] = entry
-        return entry
+        return hori, vert
 
     def __len__(self) -> int:
         return len(self.records)
@@ -652,12 +676,17 @@ class HuPRRadarMapPoseDataset:
         }
 
     def __getitem__(self, index: int) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
+        return self._frame(index, self._load_capture(self.records[index]["pkl_path"]))
+
+    def _frame(
+        self, index: int, capture: tuple[Sequence[object], Sequence[object]]
+    ) -> tuple[RadioTensor, dict[str, torch.Tensor]]:
         record = self.records[index]
         if not hasattr(self, "_rows"):
             self.metadata_rows()
         pkl_path: Path = record["pkl_path"]
         frame: int = record["frame"]
-        hori_frames, vert_frames = self._load_capture(pkl_path)
+        hori_frames, vert_frames = capture
         if not 0 <= frame < len(hori_frames):
             raise ValueError(
                 f"{pkl_path}: annotated frame {frame} out of range for {len(hori_frames)} frames"
